@@ -4,6 +4,8 @@ import java.util.Locale
 
 private val UPLUS_HAIER_MODEL = Regex("""(?<![a-z0-9])uplus[-_]haier(?![a-z0-9])""")
 private val MIDEA_AC_MODEL = Regex("""(?<![a-z0-9])midea[-_ ]+ac(?![a-z0-9])""")
+private val SAMSUNG_WATCH_MODEL = Regex("""sm-[rl]\d{3}[a-z]*""")
+private val XIAOMI_SOUNDBOX_MODEL = Regex("""miaisoundbox(?:[-_][a-z0-9]+)?""")
 
 fun inferDeviceProfile(d: DeviceItem): DeviceVisualProfile {
     // 只有 APP 本地手动类型才当作强制类型；Hub / 路由器返回的 devType 只做弱参考，避免把海尔热水器、美的空调误锁成“路由/AP”。
@@ -41,13 +43,15 @@ fun inferDeviceProfile(d: DeviceItem): DeviceVisualProfile {
 }
 
 fun inferDeviceTypeRule(d: DeviceItem): DeviceTypeRule {
-    val text = deviceFingerprintText(d)
-    if (text.isBlank()) return deviceTypeById("unknown")
-
     // 名称/备注是用户和路由器给出的“设备身份”，优先级高于 SSID、AP 名称、MAC 厂商和 Hub 旧分类。
     // 典型修复：设备名 iPad 不能因为连接到 @Ruijie-s8067 就被误判成路由/AP。
     strongNameType(d)?.let { return it }
+    if (d.manualType.isBlank()) {
+        recognizedModelType(d.devModel)?.let { return it }
+    }
 
+    val text = deviceFingerprintText(d)
+    if (text.isBlank()) return deviceTypeById("unknown")
     var best = deviceTypeById("unknown")
     var bestScore = 0
     for (rule in DEVICE_TYPE_RULES) {
@@ -60,16 +64,22 @@ fun inferDeviceTypeRule(d: DeviceItem): DeviceTypeRule {
     }
     if (bestScore <= 0) return deviceTypeById("unknown")
 
-    // 品牌太泛时防误判：只有品牌命中但没有类型词时，不把“美的/海尔/小米/华为”等泛品牌硬判成具体设备。
-    val hasTypeKeyword = best.keywords.any { containsToken(text, it) }
-    val onlyBrand = !hasTypeKeyword && best.brands.any { containsToken(text, it) }
-    if (onlyBrand && best.id in listOf(
-            "router", "ont", "desktop", "laptop", "mini_pc", "aircon", "fridge", "washer", "water_heater", "tv", "tv_box", "projector"
-        )
-    ) {
-        return deviceTypeById("unknown")
-    }
     return best
+}
+
+private fun recognizedModelType(raw: String): DeviceTypeRule? {
+    val model = raw.trim().lowercase(Locale.ROOT)
+    val type = when {
+        model == "nas" || model in ugreenNasModelTokens -> "nas"
+        model == "onvif camera" -> "camera"
+        model == "router / gateway" -> "router"
+        SAMSUNG_WATCH_MODEL.matches(model) -> "watch"
+        XIAOMI_SOUNDBOX_MODEL.matches(model) -> "speaker"
+        UPLUS_HAIER_MODEL.matches(model) -> "fridge"
+        MIDEA_AC_MODEL.matches(model) -> "aircon"
+        else -> return null
+    }
+    return deviceTypeById(type)
 }
 
 private fun strongNameType(d: DeviceItem): DeviceTypeRule? {
@@ -140,14 +150,15 @@ private fun scoreDeviceRule(text: String, rule: DeviceTypeRule): Int {
             else -> 14
         }
     }
-    for (brand in rule.brands) {
-        if (containsToken(text, brand)) score += 7
-    }
     for (alias in rule.aliases) {
         if (containsToken(text, alias)) score += 14
     }
-    if (score > 0) score += rule.priority / 10
-    return score
+    // A brand can rank matching types, but is insufficient to choose one on its own.
+    if (score == 0) return 0
+    for (brand in rule.brands) {
+        if (containsToken(text, brand)) score += 7
+    }
+    return score + rule.priority / 10
 }
 
 private fun containsToken(text: String, token: String): Boolean {

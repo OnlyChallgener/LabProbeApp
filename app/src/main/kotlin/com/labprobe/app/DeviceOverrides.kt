@@ -81,6 +81,7 @@ fun applyEventDeviceNames(
             manualType = override?.typeId.orEmpty().ifBlank { device?.manualType.orEmpty() }.ifBlank { event.manualType },
             devType = device?.devType.orEmpty().ifBlank { event.devType },
             manufacture = device?.manufacture.orEmpty().ifBlank { event.manufacture },
+            devModel = event.devModel.ifBlank { device?.devModel.orEmpty() },
             osType = device?.osType.orEmpty().ifBlank { event.osType },
             hostName = device?.hostName.orEmpty().ifBlank { event.hostName }
         )

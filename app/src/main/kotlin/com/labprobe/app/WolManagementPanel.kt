@@ -562,6 +562,7 @@ private fun mergePreferFreshDevice(old: DeviceItem, fresh: DeviceItem): DeviceIt
         ipv6 = mergedIpv6.map { it.address },
         ipv6Candidates = mergedIpv6,
         manufacture = fresh.manufacture.ifBlank { old.manufacture },
+        devModel = fresh.devModel.ifBlank { old.devModel },
         devType = fresh.devType.ifBlank { old.devType },
         osType = fresh.osType.ifBlank { old.osType },
         hostName = fresh.hostName.ifBlank { old.hostName },

@@ -6,6 +6,18 @@ import java.util.Locale
 
 private val DEVICE_VALUE_SPLIT = Regex("[,;，；\\s]+")
 
+private fun readDeviceIdentityText(field: (String) -> String, vararg keys: String): String =
+    keys.asSequence()
+        .map(field)
+        .firstOrNull { it.isNotBlank() && it != "--" && !it.equals("nan", ignoreCase = true) }
+        .orEmpty()
+
+private fun readDeviceModel(field: (String) -> String): String =
+    readDeviceIdentityText(field, "devModel", "deviceModel", "model", "product")
+
+private fun readDeviceManufacturer(field: (String) -> String): String =
+    formatManufacturer(readDeviceIdentityText(field, "manufacture", "manufacturer", "mfr", "vendor", "oui"))
+
 /** Convert a network rate in bit/s to the byte/s value used by DeviceItem. */
 internal fun rateBitsPerSecondToBytesPerSecond(bitsPerSecond: Long): Long {
     val safe = bitsPerSecond.coerceAtLeast(0L)
@@ -96,7 +108,8 @@ fun parseEvents(json: String): List<EventItem> {
             offlineAt = field("offlineAt"),
             onlineDurationText = field("onlineDurationText"),
             mac = field("mac").ifBlank { field("deviceMac") }.ifBlank { field("lastMac") },
-            manufacture = formatManufacturer(field("manufacture").ifBlank { field("vendor") }.ifBlank { field("oui") }),
+            manufacture = readDeviceManufacturer(::field),
+            devModel = readDeviceModel(::field),
             devType = field("devType").ifBlank { field("deviceType") },
             osType = field("osType").ifBlank { field("os") },
             hostName = field("hostName").ifBlank { field("hostname") },
@@ -110,6 +123,10 @@ fun parseEvents(json: String): List<EventItem> {
 private fun parseDevice(o: JSONObject?): DeviceItem? {
     if (o == null) return null
     fun f(k: String): String = cleanApiText(o.optString(k, ""))
+    val model = readDeviceModel(::f).ifBlank {
+        val raw = o.optJSONObject("raw")
+        readDeviceModel { cleanApiText(raw?.optString(it)) }
+    }
 
     val mac = cleanMac(f("mac"))
     val name = f("name").ifBlank { f("devRecommend") }.ifBlank { f("hostName") }.ifBlank { mac }
@@ -136,7 +153,8 @@ private fun parseDevice(o: JSONObject?): DeviceItem? {
         todayOnlineDate = f("todayOnlineDate"),
         ipv6 = ipv6List,
         ipv6Candidates = ipv6Candidates,
-        manufacture = formatManufacturer(f("manufacture").ifBlank { f("vendor") }.ifBlank { f("oui") }),
+        manufacture = readDeviceManufacturer(::f),
+        devModel = model,
         devType = f("devType").ifBlank { f("deviceType") }.ifBlank { f("type") },
         osType = f("osType").ifBlank { f("os") },
         hostName = f("hostName").ifBlank { f("hostname") },
@@ -363,6 +381,7 @@ fun DeviceItem.toJson(): JSONObject =
                 .put("historical", candidate.historical)
         }))
         .put("manufacture", manufacture)
+        .put("devModel", devModel)
         .put("devType", devType)
         .put("osType", osType)
         .put("hostName", hostName)
@@ -376,24 +395,6 @@ fun DeviceItem.toJson(): JSONObject =
         .put("todayDownload", todayDownload)
         .put("totalUpload", totalUpload)
         .put("totalDownload", totalDownload)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
-        .put("realtimeUploadBytes", realtimeUploadBytes)
-        .put("realtimeDownloadBytes", realtimeDownloadBytes)
-        .put("connectionCount", connectionCount)
         .put("realtimeUploadBytes", realtimeUploadBytes)
         .put("realtimeDownloadBytes", realtimeDownloadBytes)
         .put("connectionCount", connectionCount)
@@ -417,6 +418,7 @@ fun EventItem.toJson(): JSONObject = JSONObject()
     .put("onlineDurationText", onlineDurationText)
     .put("mac", mac)
     .put("manufacture", manufacture)
+    .put("devModel", devModel)
     .put("devType", devType)
     .put("osType", osType)
     .put("hostName", hostName)

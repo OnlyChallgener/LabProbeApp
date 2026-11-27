@@ -295,6 +295,9 @@ fun DeviceDetailScreen(
                 DeviceDetailGridItem("主机名", cleanApiText(device.hostName).ifBlank { "--" }, Modifier.weight(1f), labelWidth = 44.dp)
                 DeviceDetailGridItem("备注", cleanApiText(device.remark).ifBlank { "--" }, Modifier.weight(1f), labelWidth = 36.dp)
             }
+            if (device.devModel.isNotBlank()) {
+                DeviceDetailGridItem("型号", device.devModel, Modifier.fillMaxWidth(), labelWidth = 44.dp)
+            }
         }
 
 

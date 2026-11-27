@@ -2064,6 +2064,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     realtimeUploadBytes = existing.realtimeUploadBytes,
                     realtimeDownloadBytes = existing.realtimeDownloadBytes,
                     ipv6Candidates = ipv6Candidates,
+                    devModel = item.devModel.ifBlank { existing.devModel },
                 )
             } else {
                 item
@@ -2085,6 +2086,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
             currentFresh.copy(
                 remark = current.remark.ifBlank { currentFresh.remark },
                 manualType = current.manualType.ifBlank { currentFresh.manualType },
+                devModel = currentFresh.devModel.ifBlank { current.devModel },
                 wolEnabledOverride = current.wolEnabledOverride ?: currentFresh.wolEnabledOverride,
                 followedOverride = current.followedOverride ?: currentFresh.followedOverride,
             )
@@ -2415,7 +2417,10 @@ class AppState(private val prefs: AppPrefs, context: Context) {
 
     private fun applyFullSnapshot(snapshot: HubSyncSnapshot, silent: Boolean) {
         val previousEventKeys = events.mapTo(mutableSetOf(), ::eventNotificationIdentity)
-        val online = applyDeviceOverrides(mergeIpv6NeighborsFromStatus(snapshot.statusRoot, snapshot.onlineDevices), deviceOverrides)
+        val online = applyDeviceOverrides(
+            mergeIpv6NeighborsFromStatus(snapshot.statusRoot, retainDeviceModels(onlineDevices, snapshot.onlineDevices)),
+            deviceOverrides
+        )
         val watched = applyDeviceOverrides(mergeIpv6NeighborsFromStatus(snapshot.statusRoot, snapshot.watchedDevices), deviceOverrides)
         val normalizedEvents = normalizeDeviceEvents(snapshot.events)
         val disappeared = onlineDevices
@@ -2515,7 +2520,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     val next = source.map {
                         if (cleanMac(it.mac).equals(cleanMac(fixed.mac), ignoreCase = true)) {
                             found = true
-                            fixed
+                            fixed.withPreviousModel(it)
                         } else it
                     }.toMutableList()
                     if (!found) next += fixed
@@ -2694,7 +2699,10 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         val devOnline = deviceLists.second
         val evs = normalizeDeviceEvents(rawEvents)
         val statusChanged = status?.toString() != stRoot.toString()
-        val devOnlineWithIpv6 = applyDeviceOverrides(mergeIpv6NeighborsFromStatus(stRoot, devOnline), deviceOverrides)
+        val devOnlineWithIpv6 = applyDeviceOverrides(
+            mergeIpv6NeighborsFromStatus(stRoot, retainDeviceModels(onlineDevices, devOnline)),
+            deviceOverrides
+        )
         val devWatchedWithIpv6 = applyDeviceOverrides(mergeIpv6NeighborsFromStatus(stRoot, devWatched), deviceOverrides)
         val mergedDevices = preserveFollowedDeviceSnapshots(
             base = mergeDeviceCache(
@@ -6856,7 +6864,7 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
     var editingDevice by remember { mutableStateOf(false) }
     // Type inference and WOL advice use identity fields, independent of live Wi-Fi telemetry.
     val profile = remember(
-        d.name, d.remark, d.manualType, d.manufacture, d.devType, d.osType,
+        d.name, d.remark, d.manualType, d.manufacture, d.devModel, d.devType, d.osType,
         d.hostName, d.wolMode, d.wolEnabledOverride
     ) { inferDeviceProfile(d) }
     val wifi = remember(d.ssid, d.band, d.rssi, d.rxrate, d.connectType) { hasWifiInfo(d) }
@@ -12251,6 +12259,7 @@ private fun eventDeviceProfile(e: EventItem, deviceLookup: EventDeviceLookup): D
         onlineDurationText = e.onlineDurationText,
         lastSeenAt = e.time,
         manufacture = e.manufacture,
+        devModel = e.devModel,
         devType = e.devType,
         osType = e.osType,
         hostName = e.hostName,
@@ -12261,7 +12270,7 @@ private fun eventDeviceProfile(e: EventItem, deviceLookup: EventDeviceLookup): D
     val identity = offlineDeviceIdentity(probe)
     val matched = eventMac.takeIf(String::isNotBlank)?.let(deviceLookup.byMac::get)
         ?: identity.takeIf { it.startsWith("name:") }?.let(deviceLookup.byNameIdentity::get)
-    return inferDeviceProfile(matched ?: probe)
+    return inferDeviceProfile(matched?.withPreviousModel(probe) ?: probe)
 }
 
 fun eventTitle(e: EventItem): String {

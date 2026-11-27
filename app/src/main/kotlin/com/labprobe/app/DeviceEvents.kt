@@ -68,6 +68,7 @@ fun mergeDeviceCache(old: List<DeviceItem>, fresh: List<DeviceItem>): List<Devic
                 ipv6 = mergedIpv6.map { it.address },
                 ipv6Candidates = mergedIpv6,
                 manufacture = n.manufacture.ifBlank { o.manufacture },
+                devModel = n.devModel.ifBlank { o.devModel },
                 devType = n.devType.ifBlank { o.devType },
                 osType = n.osType.ifBlank { o.osType },
                 hostName = n.hostName.ifBlank { o.hostName },
@@ -82,10 +83,22 @@ fun mergeDeviceCache(old: List<DeviceItem>, fresh: List<DeviceItem>): List<Devic
                 totalUpload = n.totalUpload.ifBlank { o.totalUpload },
                 totalDownload = n.totalDownload.ifBlank { o.totalDownload }
             )
-        } else n
+        } else n.withPreviousModel(o)
     }.toMutableList()
     old.filter { !it.online && cleanMac(it.mac) !in freshKeys }.forEach { merged += it }
     return merged.map(DeviceItem::retainIpv6Candidates)
+}
+
+internal fun DeviceItem.withPreviousModel(previous: DeviceItem?): DeviceItem {
+    if (devModel.isNotBlank() || previous == null || previous.devModel.isBlank()) return this
+    val key = cleanMac(mac)
+    return if (key.isNotBlank() && key == cleanMac(previous.mac)) copy(devModel = previous.devModel) else this
+}
+
+internal fun retainDeviceModels(previous: List<DeviceItem>, fresh: List<DeviceItem>): List<DeviceItem> {
+    val byMac = previous.filter { it.devModel.isNotBlank() && it.mac.isNotBlank() }.associateBy { cleanMac(it.mac) }
+    if (byMac.isEmpty()) return fresh
+    return fresh.map { it.withPreviousModel(byMac[cleanMac(it.mac)]) }
 }
 
 fun normalizeDeviceEvents(raw: List<EventItem>): List<EventItem> {

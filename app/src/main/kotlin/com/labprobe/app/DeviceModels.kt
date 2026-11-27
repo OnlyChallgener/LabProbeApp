@@ -37,7 +37,8 @@ data class DeviceItem(
     val connectionCount: Int = 0,
     val todayOnlineDurationSec: Long = 0L,
     val todayOnlineDurationText: String = "",
-    val todayOnlineDate: String = ""
+    val todayOnlineDate: String = "",
+    val devModel: String = ""
 )
 
 data class DeviceVisualProfile(
@@ -73,5 +74,6 @@ data class EventItem(
     val osType: String = "",
     val hostName: String = "",
     val remark: String = "",
-    val manualType: String = ""
+    val manualType: String = "",
+    val devModel: String = ""
 )

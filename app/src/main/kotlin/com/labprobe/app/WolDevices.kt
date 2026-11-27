@@ -81,6 +81,7 @@ fun buildWolRuntimes(configs: List<WolDeviceConfig>, sharedDevices: List<DeviceI
             ipv6 = d?.ipv6 ?: emptyList(),
             ipv6Candidates = d?.ipv6Candidates ?: emptyList(),
             manufacture = d?.manufacture ?: "",
+            devModel = d?.devModel.orEmpty(),
             devType = d?.devType ?: "",
             osType = d?.osType ?: "",
             hostName = d?.hostName ?: "",
