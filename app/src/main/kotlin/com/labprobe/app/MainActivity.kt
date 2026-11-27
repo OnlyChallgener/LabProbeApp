@@ -4015,6 +4015,7 @@ fun ExpressiveCard(
     compactTitle: Boolean = false,
     titleFontSize: androidx.compose.ui.unit.TextUnit? = null,
     coreSurface: Boolean = false,
+    titleMaxLines: Int = 1,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val cardContent: @Composable ColumnScope.() -> Unit = {
@@ -4038,7 +4039,7 @@ fun ExpressiveCard(
                     } else androidx.compose.ui.unit.TextUnit.Unspecified,
                     fontWeight = if (coreSurface) FontWeight.SemiBold else FontWeight.Black,
                     color = LabV2.Ink,
-                    maxLines = 1,
+                    maxLines = titleMaxLines,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!subtitle.isNullOrBlank()) {
@@ -6513,14 +6514,13 @@ fun StatusPill(label: String, value: String, color: Color) {
 @Composable
 fun DevicesScreen(state: AppState, topNav: @Composable () -> Unit, onOpenTraffic: () -> Unit, onOpenDetails: (String) -> Unit) {
     var mode by rememberSaveable { mutableStateOf("watch") }
-    val shared = remember(state.devices, state.onlineDevices, state.offlineDevices) {
-        mergeSharedDeviceState(state.devices + state.offlineDevices, state.onlineDevices)
-    }
-    val followed = remember(shared) { followedDeviceList(shared) }
     val list = when (mode) {
         "online" -> state.onlineDevices
         "offline" -> state.offlineDevices
-        else -> followed
+        "wol" -> emptyList()
+        else -> remember(state.devices, state.onlineDevices, state.offlineDevices) {
+            followedDeviceList(mergeSharedDeviceState(state.devices + state.offlineDevices, state.onlineDevices))
+        }
     }
     val wolCount = remember(state.wolDevices) { state.wolDevices.count { it.enabled } }
     LazyColumn(
@@ -6854,7 +6854,11 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var editingDevice by remember { mutableStateOf(false) }
-    val profile = remember(d.name, d.remark, d.manualType, d.mac, d.manufacture, d.devType, d.osType, d.hostName, d.wolMode, d.wolEnabledOverride, d.connectType, d.ssid, d.band, d.rssi, d.rxrate) { inferDeviceProfile(d) }
+    // Type inference and WOL advice use identity fields, independent of live Wi-Fi telemetry.
+    val profile = remember(
+        d.name, d.remark, d.manualType, d.manufacture, d.devType, d.osType,
+        d.hostName, d.wolMode, d.wolEnabledOverride
+    ) { inferDeviceProfile(d) }
     val wifi = remember(d.ssid, d.band, d.rssi, d.rxrate, d.connectType) { hasWifiInfo(d) }
     val wolManaged = remember(d.mac, state.wolDevices) { state.wolDevices.any { it.enabled && it.mac.equals(d.mac, ignoreCase = true) } }
     ExpressiveCard(
@@ -6868,14 +6872,15 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
         accent = profile.accent,
         iconKey = profile.iconKey,
         coreSurface = true,
+        titleMaxLines = 2,
         headerAction = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 androidx.compose.material3.Surface(onClick = { editingDevice = true }, modifier = Modifier.size(28.dp), shape = CircleShape, color = DEVICE_ICON_ACCENT.copy(alpha = .11f)) {
-                    Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Edit, null, tint = DEVICE_ICON_ACCENT, modifier = Modifier.size(15.dp)) }
+                    Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Edit, "编辑设备", tint = DEVICE_ICON_ACCENT, modifier = Modifier.size(15.dp)) }
                 }
                 if (onDelete != null) {
                     IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
-                        Box(contentAlignment = Alignment.Center) { Icon(LabActionIcons.Delete, null, tint = LabV2.Red, modifier = Modifier.size(15.dp)) }
+                        Box(contentAlignment = Alignment.Center) { Icon(LabActionIcons.Delete, "移除离线设备", tint = LabV2.Red, modifier = Modifier.size(15.dp)) }
                     }
                 }
                 Surface(shape = RoundedCornerShape(99.dp), color = if (d.online) Color(0xFFDCFCE7) else Color(0xFFF1F5F9)) {
@@ -6896,7 +6901,7 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
             .clip(LabCoreSurface.CardShape)
             .labCardCombinedClickable(onClick = onOpenDetails, onLongClick = onOpenDetails)
     ) {
-        DeviceSmartInfo(d, profile)
+        DeviceSmartInfo(d, wifi)
         if (!d.online && wolManaged) {
             Row(
                 Modifier.fillMaxWidth().height(34.dp),
@@ -6955,10 +6960,9 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
 }
 
 @Composable
-fun DeviceSmartInfo(d: DeviceItem, profile: DeviceVisualProfile) {
+private fun DeviceSmartInfo(d: DeviceItem, wifi: Boolean) {
     val ip4 = cleanApiText(d.ip).ifBlank { cleanApiText(d.lastKnownIp()) }.ifBlank { "--" }
     val v6Pick = remember(d.ipv6, d.ipv6Candidates) { d.pickIpv6() }
-    val wifi = hasWifiInfo(d)
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         if (wifi) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
