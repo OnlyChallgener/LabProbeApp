@@ -9,6 +9,93 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChildReportRecoveryTest {
+    @Test fun ambiguousEmptyMembershipCannotReplaceTheSavedDirectory() = runBlocking {
+        val date = childGuardStatisticsDate()
+        val cache = Cache()
+        val overview = JSONObject().put("date", date)
+            .put("devices", JSONArray().put(JSONObject().put("uid", "kid")))
+        val repo = RealChildInternetRepository("BE72", ChildGuardTransport { path, _, _ ->
+            if ("/overview" in path) overview else payload(date)
+        }, cache, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        try {
+            repo.updateOverviewFromAggregate()
+            val key = childGuardOverviewCacheKey("BE72", date)
+            val saved = cache.read(key)
+            overview.put("devices", JSONArray())
+            repo.updateOverviewFromAggregate()
+            assertEquals("kid", repo.state.devices.single().summary.deviceId)
+            assertEquals(saved, cache.read(key))
+            overview.put("membershipConfirmed", true)
+            repo.updateOverviewFromAggregate()
+            assertTrue(repo.state.devices.isEmpty())
+            assertTrue(JSONObject(cache.read(key)!!).getBoolean("membershipConfirmed"))
+        } finally { repo.close() }
+    }
+
+    @Test fun lostOrOlderReportsPreserveCachedUsageUntilFreshDataRecovers() = runBlocking {
+        val date = childGuardStatisticsDate()
+        val cache = Cache()
+        val overview = JSONObject().put("date", date)
+            .put("devices", JSONArray().put(JSONObject().put("uid", "kid").put("online", true)))
+        var next = payload(date, 72).put("lastSampleAt", 120)
+        val repo = RealChildInternetRepository("BE72", ChildGuardTransport { path, _, _ ->
+            if ("/overview" in path) overview else next
+        }, cache, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        suspend fun refresh(): Result<Unit> {
+            val done = CompletableDeferred<Result<Unit>>()
+            repo.loadUsageReport("kid") { done.complete(it) }
+            return withTimeout(2000) { done.await() }
+        }
+        try {
+            repo.updateOverviewFromAggregate()
+            val key = childGuardUsageCacheKey("BE72", "kid", date)
+            val saved = cache.read(key)
+            val unavailable = JSONObject().put("source", "empty").put("date", date)
+                .put("coverage", JSONObject().put("status", "unavailable").put("hasRecords", false))
+            for (bad in listOf(unavailable, JSONObject(), payload(date, 9).put("lastSampleAt", 110))) {
+                next = bad
+                assertTrue(refresh().isFailure)
+                assertEquals(72, repo.state.devices.single().todayUsage.totalMinutes)
+                assertEquals(saved, cache.read(key))
+            }
+            next = payload(date, 75).put("lastSampleAt", 130)
+            assertTrue(refresh().isSuccess)
+            assertEquals(75, repo.state.devices.single().todayUsage.totalMinutes)
+            assertEquals("", repo.state.devices.single().usageError)
+        } finally { repo.close() }
+    }
+
+    @Test fun todayDetailUsesTheSameFullWindowCacheAndKeepsItAfterFailure() = runBlocking {
+        val date = childGuardStatisticsDate()
+        val cache = Cache()
+        var available = true
+        val requests = CopyOnWriteArrayList<String>()
+        val repo = RealChildInternetRepository("BE72", ChildGuardTransport { path, _, _ ->
+            if ("/overview" in path) {
+                JSONObject().put("date", date).put("devices", JSONArray().put(JSONObject().put("uid", "kid")))
+            } else {
+                requests += path
+                if (!available) throw HubHttpException(503, "儿童上网统计暂不可用")
+                payload(date, 72)
+            }
+        }, cache, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        suspend fun readDay(): Result<Unit> {
+            val done = CompletableDeferred<Result<Unit>>()
+            repo.loadUsageForDate("kid", date) { done.complete(it) }
+            return withTimeout(2000) { done.await() }
+        }
+        try {
+            repo.updateOverviewFromAggregate()
+            assertTrue(readDay().isSuccess)
+            available = false
+            assertTrue(readDay().isFailure)
+            assertEquals(72, repo.state.devices.single().dayUsage?.usage?.totalMinutes)
+            assertTrue(requests.all { "days=10&" in it })
+            val saved = cache.read(childGuardUsageCacheKey("BE72", "kid", date))!!
+            assertTrue(JSONObject(saved).has("range"))
+        } finally { repo.close() }
+    }
+
     @Test fun masterUsesOneConfirmedGlobalCommandEvenWithoutLoadedPlans() = runBlocking {
         val calls = CopyOnWriteArrayList<String>()
         var enabled = false

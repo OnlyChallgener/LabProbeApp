@@ -205,13 +205,10 @@ class RealChildInternetRepository internal constructor(
 
     private val api get() = ChildGuardHubApi(transport, routerId)
     private var refreshJob: kotlinx.coroutines.Job? = null
-    private val offlineReportAttempts = mutableMapOf<String, String>()
+    private val offlineReportAttempts = mutableMapOf<String, Pair<String, Long?>>()
     private var overviewJob: kotlinx.coroutines.Job? = null
     private var revision = 0L
     private val pending = mutableSetOf<String>()
-
-    /** 缓存键快照，用来定位当前连接下的报告，省掉重复磁盘扫。 */
-    @Volatile private var cacheKeys: List<String> = emptyList()
 
     private val usageJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
     private val usageLocks = ConcurrentHashMap<String, Mutex>()
@@ -232,13 +229,13 @@ class RealChildInternetRepository internal constructor(
     }
 
     override fun hydrateFromCache() {
+        val expected = revision
         scope.launch {
             val today = childGuardStatisticsDate()
-            cacheKeys = withContext(Dispatchers.IO) { cacheKeyList() }
             // 缓存里的聚合与逐台报告都是几十到几百 KB 的 JSON，解析挪出主线程；
             // 铺回界面前后状态一致，只是不再阻塞首页第一帧之后的第一次滑动。
             val cached = withContext(Dispatchers.IO) { readCachedOverview(today) }
-            if (cached == null) { state = state.copy(loading = true); return@launch }
+            if (expected != revision || cached == null || state.devices.isNotEmpty() || state.generatedAtEpoch != null) return@launch
             // 只有今天的聚合才带着「现在」的在离线；昨天的那份只留身份。
             val snapshot = if (cached.first == today) cached.second else cached.second.withoutPresence()
             applyOverview(snapshot, cacheRead = true)
@@ -249,19 +246,21 @@ class RealChildInternetRepository internal constructor(
             reports.forEach { (uid, report) ->
                 applyCachedReportToState(uid, report)
             }
-            state = state.copy(loading = state.devices.isEmpty())
         }
     }
 
     /** 今天的聚合优先；换天了才退回最近一份，至少设备名单不用等网络。 */
     private fun readCachedOverview(today: String): Pair<String, ChildGuardOverviewSnapshot>? {
         val prefix = "$cacheNamespace|$CHILD_GUARD_OVERVIEW_SEGMENT|"
-        val keys = cacheKeys.filter { it.startsWith(prefix) }.sortedBy { it.substringAfterLast('|') }
+        val keys = runCatching { cache.keys() }.getOrDefault(emptyList())
+            .filter { it.startsWith(prefix) }.sortedBy { it.substringAfterLast('|') }
             .takeIf { it.isNotEmpty() } ?: return null
-        val chosen = if (keys.last() == today) keys.last() else keys.lastOrNull { it != today } ?: keys.last()
-        val raw = runCatching { cache.read(chosen) }.getOrNull() ?: return null
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        return runCatching { chosen.substringAfterLast('|') to parseChildGuardOverview(root) }.getOrNull()
+        return keys.asReversed().firstNotNullOfOrNull { key ->
+            val date = key.lastDatePart() ?: return@firstNotNullOfOrNull null
+            if (date > today) return@firstNotNullOfOrNull null
+            val snapshot = runCatching { cache.read(key)?.let(::JSONObject)?.let(::parseChildGuardOverview) }.getOrNull()
+            snapshot?.takeIf { it.hasDeviceRows }?.let { date to it }
+        }
     }
 
     override fun refreshOverview() {
@@ -282,7 +281,9 @@ class RealChildInternetRepository internal constructor(
             if (expected != revision) return
             val snapshot = withContext(Dispatchers.IO) {
                 parseChildGuardOverview(root).also { parsed ->
-                    cache.write(childGuardOverviewCacheKey(cacheNamespace, parsed.date.ifBlank { childGuardStatisticsDate() }), root.toString())
+                    if (parsed.hasDeviceRows) {
+                        cache.write(childGuardOverviewCacheKey(cacheNamespace, parsed.date.ifBlank { childGuardStatisticsDate() }), root.toString())
+                    }
                 }
             }
             applyOverview(snapshot)
@@ -318,15 +319,17 @@ class RealChildInternetRepository internal constructor(
             val uid = device.summary.deviceId
             val offline = device.presence?.online == false
             if (!offline) offlineReportAttempts.remove(uid)
-            if (offline && offlineReportAttempts[uid] == date) continue
+            val attempt = offlineReportAttempts[uid]
+            val sample = state.lastSampleAtEpoch ?: 0L
+            if (offline && attempt?.first == date && (attempt.second == null || attempt.second == sample)) continue
             try {
                 updateUsageFromReport(uid, expected)
-                if (expected == revision && offline) offlineReportAttempts[uid] = date
+                if (expected == revision && offline) offlineReportAttempts[uid] = date to null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (offline) {
-                    if (expected == revision) offlineReportAttempts[uid] = date
+                    if (expected == revision) offlineReportAttempts[uid] = date to sample
                     continue
                 }
                 // A tunnel/proxy recycled the idle socket: retry silently once on
@@ -345,7 +348,7 @@ class RealChildInternetRepository internal constructor(
                 // One device's report missing must not light up the whole screen:
                 // the numbers stay `--` and the card says it once.
                 if (expected == revision) {
-                    updateDevice(uid) { it.copy(usageError = error.reportReadMessage()) }
+                    updateDevice(uid) { it.copy(usageError = error.reportReadMessage(), usage = it.usage?.copy(stale = true)) }
                 }
             }
         }
@@ -382,7 +385,7 @@ class RealChildInternetRepository internal constructor(
         }
         // 聚合里消失的设备是 Hub 确认过的离队成员才掉出列表；整个 devices
         // 字段缺失（旧 Hub / 降级 payload）时保留上一屏，绝不因为读不到就清空。
-        val kept = if (snapshot.hasDeviceRows) matched else previous.ifEmpty { matched }
+        val kept = if (snapshot.hasDeviceRows) matched else previous
         state = state.copy(
             devices = kept,
             masterEnabled = snapshot.masterEnabled ?: state.masterEnabled,
@@ -413,11 +416,11 @@ class RealChildInternetRepository internal constructor(
                 }
                 if (expected != revision) return@launch
                 state = state.copy(
-                    devices = mergeChildGuardDeviceList(state.devices, devices, caps),
+                    devices = devices?.let { mergeChildGuardDeviceList(state.devices, it, caps) } ?: state.devices,
                     capabilities = caps, loading = false
                 )
                 // A single sequence avoids flooding the router with three calls per device at once.
-                for (device in devices) {
+                for (device in devices.orEmpty()) {
                     if (expected != revision) break
                     try { readDetails(device.summary.deviceId, expected) }
                     catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
@@ -606,15 +609,14 @@ class RealChildInternetRepository internal constructor(
                 cachedVisible = applyCachedUsage(uid)
                 // Reports are Hub aggregates: never wait for router plans/runtime here.
                 updateUsageFromReport(uid, expected)
-                // 一次成功的读取就是这一屏的「新」，之前那条红色横幅该退了。
-                if (expected == revision) updateDevice(uid) { it.copy(usageError = "") }
                 onResult(Result.success(Unit))
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) {
                 if (expected == revision) updateDevice(uid) {
                     // A cached report is already useful content. Keep it in place and
                     // avoid replacing the screen with a transient refresh warning.
-                    it.copy(usageError = if (cachedVisible) "" else error.reportReadMessage())
+                    it.copy(usageError = if (cachedVisible && error !is ChildUsageUnavailable) "" else error.reportReadMessage(),
+                        usage = it.usage?.copy(stale = true))
                 }
                 onResult(Result.failure(error))
             } finally {
@@ -645,45 +647,41 @@ class RealChildInternetRepository internal constructor(
         val expected = revision
         if (date.isBlank()) return
         updateDevice(uid) { current ->
-            current.copy(dayUsage = ChildGuardDayUsage(
+            val prior = current.dayUsage?.takeIf { it.date == date }
+            current.copy(dayUsage = prior?.copy(loading = true) ?: ChildGuardDayUsage(
                 date, InternetUsageSummary(null, emptyList(), emptyList()), loading = true))
         }
         scope.launch {
             try {
-                val cached = withContext(Dispatchers.IO) {
-                    runCatching { cache.read(usageCacheKey(uid, date)) }.getOrNull()
-                        ?.let { raw -> runCatching { parseChildGuardUsageReport(JSONObject(raw)).today }.getOrNull() }
-                }
+                val cached = withContext(Dispatchers.IO) { readCachedReport(uid, date) }
                 if (expected != revision) return@launch
-                if (cached != null && date != childGuardStatisticsDate()) {
-                    setDayUsage(uid, date, cached)
+                if (cached != null && !cached.isUsageUnavailable()) setDayUsage(uid, date, cached.today)
+                if (cached != null && !cached.isUsageUnavailable() && date != childGuardStatisticsDate()) {
                     onResult(Result.success(Unit))
                     return@launch
                 }
-                val device = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) }
-                val payload = withContext(Dispatchers.IO) {
-                    api.usageReportPayload(uid, device?.summary?.macAddresses ?: emptySet(), date = date, days = 1)
-                }
-                val parsed = withContext(Dispatchers.IO) { parseChildGuardUsageReport(payload) }
-                check(parsed.stats.date == date) { "报告日期不匹配，请稍后刷新" }
-                if (parsed.isUsageUnavailable()) {
-                    updateDevice(uid) { it.copy(usageError = "统计暂时不可用，已保留上次数据") }
-                    onResult(Result.failure(IllegalStateException("统计暂时不可用，已保留上次数据")))
-                    return@launch
-                }
-                val keys = withContext(Dispatchers.IO) {
-                    cache.write(usageCacheKey(uid, date), payload.toString())
-                    cacheKeyList()
+                val day = if (date == childGuardStatisticsDate()) {
+                    // Today's full report owns its cache key, including the recent window.
+                    updateUsageFromReport(uid, expected)?.takeUnless { it.isUsageUnavailable() }?.today
+                } else {
+                    val macs = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) }?.summary?.macAddresses.orEmpty()
+                    withContext(Dispatchers.IO) {
+                        val payload = api.usageReportPayload(uid, macs, date = date, days = 1)
+                        val report = parseChildGuardUsageReport(payload)
+                        requireUsageDate(report, date)
+                        if (report.isUsageUnavailable()) throw ChildUsageUnavailable()
+                        cache.write(usageCacheKey(uid, date), payload.toString())
+                        report.today
+                    }
                 }
                 if (expected != revision) return@launch
-                cacheKeys = keys
-                setDayUsage(uid, date, parsed.today)
+                setDayUsage(uid, date, day ?: throw ChildUsageUnavailable())
                 onResult(Result.success(Unit))
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) {
                 // 抓不到就把那一格留空、停掉转圈：列表页还在，用户没做错什么，
                 // 不值得为一次逐日补读弹红色横幅。
-                updateDevice(uid) { current ->
+                if (expected == revision) updateDevice(uid) { current ->
                     val slot = current.dayUsage
                     if (slot != null && slot.date == date) current.copy(dayUsage = slot.copy(loading = false))
                     else current
@@ -702,8 +700,17 @@ class RealChildInternetRepository internal constructor(
     }
 
     private suspend fun readDetails(uid: String, expected: Long) {
-        val device = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) } ?: return
-        updateUsageFromReport(uid, expected)
+        if (state.devices.none { it.summary.matchesChildGuardDevice(uid) }) return
+        try {
+            updateUsageFromReport(uid, expected)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (expected == revision) updateDevice(uid) {
+                it.copy(usageError = error.reportReadMessage(), usage = it.usage?.copy(stale = true))
+            }
+        }
+        if (expected != revision) return
         val client = api
         val plans = withContext(Dispatchers.IO) { client.plans(uid) }
         val runtime = withContext(Dispatchers.IO) { client.runtime(uid) }
@@ -740,21 +747,22 @@ class RealChildInternetRepository internal constructor(
     }
 
     /** 上网报告 payload 的唯一抓取入口；写入状态的一律是 `applyUsage`。 */
-    internal suspend fun updateUsageFromReport(uid: String, expected: Long = revision) {
+    internal suspend fun updateUsageFromReport(uid: String, expected: Long = revision): ChildGuardUsageReport? {
         // No time-based dedupe here: the same function serves foreground polling,
         // explicit refresh (loadUsageReport) and detail opening. A blanket window
         // would silently swallow a real refresh or a device coming back online.
         // Offline "settle once" is handled by offlineReportAttempts in the polling
         // caller, which is the only place that should throttle repeat reads.
-        usageLocks.computeIfAbsent(uid) { Mutex() }.withLock {
-            if (expected != revision || uid in pending) return@withLock
-            val device = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) } ?: return@withLock
+        return usageLocks.computeIfAbsent(uid) { Mutex() }.withLock {
+            if (expected != revision || uid in pending) return@withLock null
+            val device = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) } ?: return@withLock null
+            val date = childGuardStatisticsDate()
             val payload = withContext(Dispatchers.IO) {
                 api.usageReportPayload(uid, device.summary.macAddresses,
-                    date = childGuardStatisticsDate(), days = USAGE_REPORT_WINDOW_DAYS)
+                    date = date, days = USAGE_REPORT_WINDOW_DAYS)
             }
-            if (expected != revision || uid in pending) return@withLock
-            applyUsage(uid, payload)
+            if (expected != revision || uid in pending || date != childGuardStatisticsDate()) return@withLock null
+            applyUsage(uid, date, payload, expected)
         }
     }
 
@@ -762,19 +770,22 @@ class RealChildInternetRepository internal constructor(
      * 报告 → 设备状态：全场唯一写统计数字的地方（实时抓取、缓存回放、显式刷新
      * 三条路都汇到这里），所以缓存回放和实况永远不会长成两副样子。
      */
-    private suspend fun applyUsage(uid: String, payload: JSONObject) {
-        val report = withContext(Dispatchers.IO) { parseChildGuardUsageReport(payload) }
-        if (report.isUsageUnavailable()) {
-            updateDevice(uid) { it.copy(usageError = "统计暂时不可用，已保留上次数据") }
-            return
-        }
-        val keys = withContext(Dispatchers.IO) {
-            val date = report.stats.date.ifBlank { childGuardStatisticsDate() }
+    private suspend fun applyUsage(uid: String, date: String, payload: JSONObject, expected: Long): ChildGuardUsageReport? {
+        val current = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) }?.usage?.takeIf { it.date == date }
+        val report = withContext(Dispatchers.IO) {
+            val parsed = parseChildGuardUsageReport(payload)
+            requireUsageDate(parsed, date)
+            val cached = readCachedReport(uid, date)
+            val recentDates = parsed.recent.bars.filter { it.hasData }.mapTo(mutableSetOf()) { it.date }
+            val missingHistory = cached?.recent?.bars.orEmpty().any { it.hasData && it.date != date && it.date !in recentDates }
+            if ((parsed.isUsageUnavailable() && recentDates.isEmpty()) || missingHistory ||
+                listOfNotNull(current, cached?.stats).any { !parsed.canReplace(it) }) throw ChildUsageUnavailable()
             cache.write(usageCacheKey(uid, date), payload.toString())
-            cacheKeyList()
+            parsed
         }
-        cacheKeys = keys
+        if (expected != revision) return null
         updateDevice(uid) { it.withUsage(report) }
+        return report
     }
 
     /**
@@ -789,7 +800,8 @@ class RealChildInternetRepository internal constructor(
     }
 
     private fun applyCachedReportToState(uid: String, report: ChildGuardUsageReport): Boolean {
-        if (report.stats.date != childGuardStatisticsDate() || report.isUsageUnavailable()) return false
+        if (report.stats.date != childGuardStatisticsDate() ||
+            (report.isUsageUnavailable() && !report.recent.bars.any { it.hasData })) return false
         var visible = false
         updateDevice(uid) { current ->
             visible = true
@@ -802,17 +814,14 @@ class RealChildInternetRepository internal constructor(
 
     /** 找这台设备最近一份报告的原始 JSON；纯读，供 IO 线程调用。 */
     private fun readCachedUsagePayload(uid: String): JSONObject? {
-        val prefix = usageCacheKey(uid, "")
-        // A page can request its report before asynchronous startup hydration
-        // has populated the in-memory key index. Load it once on the IO caller.
-        val keys = cacheKeys.takeIf { it.isNotEmpty() } ?: cacheKeyList().also { cacheKeys = it }
-        val latestKey = keys.filter { it.startsWith(prefix) && it.lastDatePart() != null }
-            .maxByOrNull { it.lastDatePart().orEmpty() } ?: return null
-        val raw = runCatching { cache.read(latestKey) }.getOrNull() ?: return null
-        return runCatching { JSONObject(raw) }.getOrNull()
+        return readCachedUsagePayload(uid, childGuardStatisticsDate())
     }
 
-    private fun cacheKeyList(): List<String> = runCatching { cache.keys() }.getOrDefault(emptyList())
+    private fun readCachedUsagePayload(uid: String, date: String): JSONObject? =
+        runCatching { cache.read(usageCacheKey(uid, date))?.let(::JSONObject) }.getOrNull()
+
+    private fun readCachedReport(uid: String, date: String): ChildGuardUsageReport? =
+        readCachedUsagePayload(uid, date)?.let(::parseChildGuardUsageReport)?.takeIf { it.stats.date == date }
 
     private fun setUsageLoading(uid: String, loading: Boolean) =
         updateDevice(uid) { d -> if (d.usageLoading == loading) d else d.copy(usageLoading = loading) }
@@ -916,13 +925,13 @@ class RealChildInternetRepository internal constructor(
                     val members = withTimeout(operationTimeoutMs) {
                         try { withContext(Dispatchers.IO) { api.devices() } }
                         catch (waiting: ChildGuardPendingException) {
-                            parseChildGuardDevices(awaitCommand(waiting.commandId))
+                            parseConfirmedChildGuardDevices(awaitCommand(waiting.commandId))
                         }
                     }
                     if (expected != revision) return@launch
-                    state = state.copy(devices = mergeChildGuardDeviceList(state.devices, members, state.capabilities))
+                    if (members != null) state = state.copy(devices = mergeChildGuardDeviceList(state.devices, members, state.capabilities))
                     // A real membership read confirms an add even if its original ack was lost.
-                    if (members.any { it.summary.matchesChildGuardDevice(uid) }) unresolvedCommands.remove(uid)
+                    if (members.orEmpty().any { it.summary.matchesChildGuardDevice(uid) }) unresolvedCommands.remove(uid)
                 } else {
                     readDetails(uid, expected)
                 }
@@ -978,8 +987,7 @@ internal fun ChildInternetDeviceState.withUsage(report: ChildGuardUsageReport): 
             attention = ChildAttentionState.UNKNOWN, stale = true),
         attentionEntries = report.attention,
         usageReport = report.traffic.takeIf { currentDay }, usageSource = report.source,
-        // A successful report is the only proof the link is healthy again.
-        usageError = ""
+        usageError = if (report.isUsageUnavailable()) "今日统计暂不可用" else ""
     )
 }
 
@@ -1029,7 +1037,7 @@ internal class ChildGuardHubApi(private val hub: ChildGuardTransport, routerId: 
     private val base = "/api/router/child-guard"
     private val routerQuery = "?router=${pathPart(routerId)}"
     fun capabilities() = parseChildGuardCapabilities(get("$base/capabilities$routerQuery"))
-    fun devices() = parseChildGuardDevices(get("$base/devices$routerQuery"))
+    fun devices() = parseConfirmedChildGuardDevices(get("$base/devices$routerQuery"))
 
     /**
      * 总览聚合。Hub 读的是 router_usage_minute 里已经算好的行，
@@ -1197,6 +1205,14 @@ internal fun parseChildGuardDevices(root: JSONObject): List<ChildInternetDeviceS
         )
     }
 
+private fun childGuardMembershipConfirmed(root: JSONObject, rowCount: Int): Boolean {
+    val rows = root.optJSONArray("devices") ?: return false
+    return rows.length() == rowCount && (rowCount > 0 || root.optBoolean("membershipConfirmed"))
+}
+
+private fun parseConfirmedChildGuardDevices(root: JSONObject): List<ChildInternetDeviceState>? =
+    parseChildGuardDevices(root).takeIf { childGuardMembershipConfirmed(root.data(), it.size) }
+
 /**
  * `/child-guard/overview` 的一行。这里只承认成员、身份、禁网状态与在离线；
  * 今日分钟数、深夜分钟数、提醒都不写入共享状态——那是上网报告的数字，
@@ -1240,7 +1256,7 @@ internal data class ChildGuardOverviewSnapshot(
     val generatedAtEpoch: Long? = null,
     val lastSampleAtEpoch: Long? = null,
     val stale: Boolean = false,
-    /** payload 里根本没有 devices 数组 ≠ 一台都没守护；前者不许清空上一屏。 */
+    /** Empty legacy reads are ambiguous. Hub explicitly marks confirmed empty directories. */
     val hasDeviceRows: Boolean = false,
     /** 换天后回放的聚合只剩名单：在离线一律不写，界面宁可不画徽章。 */
     val presenceKnown: Boolean = true,
@@ -1251,14 +1267,15 @@ internal data class ChildGuardOverviewSnapshot(
 
 internal fun parseChildGuardOverview(root: JSONObject): ChildGuardOverviewSnapshot {
     val d = root.data()
+    val rows = childGuardDeviceRows(root)
     return ChildGuardOverviewSnapshot(
-        devices = childGuardDeviceRows(root),
+        devices = rows,
         date = d.text("date").ifBlank { d.text("statisticsDate") },
         generatedAtEpoch = d.longOrNull("generatedAt"),
         lastSampleAtEpoch = d.longOrNull("lastSampleAt"),
         stale = d.bool("stale", default = false),
         masterEnabled = if (d.has("masterEnabled") && !d.isNull("masterEnabled")) d.optBoolean("masterEnabled") else null,
-        hasDeviceRows = d.optJSONArray("devices") != null
+        hasDeviceRows = childGuardMembershipConfirmed(d, rows.size)
     )
 }
 
@@ -1380,8 +1397,27 @@ internal data class ChildGuardUsageReport(
     val attention: List<ParentAttentionEntry> = emptyList(),
     val source: String = "",
     /** 固件设备计数器口径的流量，Hub 未返回 traffic 块时为 null。 */
-    val traffic: ChildDeviceUsageReport? = null
+    val traffic: ChildDeviceUsageReport? = null,
+    val coverageStatus: String = "",
+    val hasReportShape: Boolean = true,
 )
+
+private class ChildUsageUnavailable : IllegalStateException("儿童上网统计暂不可用")
+
+internal fun ChildGuardUsageReport.isUsageUnavailable(): Boolean =
+    !hasReportShape || (!stats.hasData && (coverageStatus == "unavailable" ||
+        (source == "empty" && coverageStatus != "no_record" && (stats.lastSampleAtEpoch ?: 0L) <= 0L)))
+
+private fun requireUsageDate(report: ChildGuardUsageReport, date: String) {
+    check(report.stats.date == date) { "报告日期不匹配，请稍后刷新" }
+}
+
+private fun ChildGuardUsageReport.canReplace(previous: ChildUsageStats): Boolean {
+    if (previous.hasData && !stats.hasData) return false
+    val sample = stats.lastSampleAtEpoch?.takeIf { it > 0L }
+    val previousSample = previous.lastSampleAtEpoch?.takeIf { it > 0L }
+    return sample == null || previousSample == null || sample >= previousSample
+}
 
 /**
  * Parses the Hub's usage report into the two summaries the report page renders.
@@ -1402,6 +1438,7 @@ internal fun parseChildGuardUsageReport(root: JSONObject, todayLabel: String = "
     val zone = childGuardZone(d.text("timezone", "tz").takeIf { it.isNotBlank() })
     val currentDate = now.atZone(zone).toLocalDate().toString()
     val date = d.text("date").ifBlank { currentDate }
+    val coverage = d.optJSONObject("coverage")
     val hasRecords = childGuardHasRecords(d)
     // 没有记录就没有「零分钟」可言：整块退回未知，界面显示 `--` 而不是 0分钟。
     val todayBars = if (hasRecords) parseHourBars(d.optJSONArray("hourly")) else emptyList()
@@ -1414,10 +1451,11 @@ internal fun parseChildGuardUsageReport(root: JSONObject, todayLabel: String = "
     val rangeDays = range?.optJSONArray("days") ?: JSONArray()
     val dayCount = rangeDays.length()
     val recentBars = (0 until dayCount).mapNotNull { index ->
-        rangeDays.optJSONObject(index)?.let { childGuardDayBar(it, isToday = it.text("date") == currentDate, todayLabel = todayLabel, zone = zone) }
+        rangeDays.optJSONObject(index)?.takeIf { it.text("date").isNotBlank() }
+            ?.let { childGuardDayBar(it, isToday = it.text("date") == currentDate, todayLabel = todayLabel, zone = zone) }
     }
     val recentEntries = parseUsageEntries(range?.optJSONArray("apps"), zone)
-    val recentTotal = recentBars.filter { it.hasData }.sumOf { it.minutes }.takeIf { recentBars.isNotEmpty() }
+    val recentTotal = recentBars.filter { it.hasData }.takeIf { it.isNotEmpty() }?.sumOf { it.minutes }
     val stats = ChildUsageStats(
         date = date,
         onlineMinutes = todayMinutes,
@@ -1440,7 +1478,10 @@ internal fun parseChildGuardUsageReport(root: JSONObject, todayLabel: String = "
         stats = stats,
         attention = childGuardAttentionEntries(stats, recentBars, parseLateNightWindows(d.optJSONArray("lateNightRanges"), zone)),
         source = d.text("source"),
-        traffic = parseChildGuardTraffic(d.optJSONObject("traffic"))
+        traffic = parseChildGuardTraffic(d.optJSONObject("traffic")),
+        coverageStatus = coverage?.text("status")?.lowercase(Locale.ROOT).orEmpty(),
+        hasReportShape = d.boolOrNull("hasData") != null || d.intOrNull("onlineMinutes") != null ||
+            coverage != null || d.optJSONObject("traffic") != null,
     )
 }
 
@@ -1759,6 +1800,7 @@ internal fun Throwable.userMessage(): String {
         ?: httpStatusInText.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     return when {
         isUnresolvedHubHost() -> "无法解析 Hub 域名，请检查手机网络或 DNS"
+        "儿童上网统计暂不可用" in raw -> "儿童上网统计暂不可用，请稍后重试"
         status in 502..504 || "bad gateway" in lower || "gateway timeout" in lower ->
             "Hub 网关无响应，路由器可能还在处理，稍后自动重试"
         status == 500 || "internal server error" in lower -> "Hub 处理失败，请稍后重试"
