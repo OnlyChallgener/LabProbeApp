@@ -153,6 +153,36 @@ internal fun workspaceRouterIdMatches(expectedServerId: String, hubReportedRoute
     return expected.equals(actual, ignoreCase = true)
 }
 
+internal suspend fun resolvePendingHubConfig(
+    prefs: AppPrefs, baseUrl: String, token: String, expectedServerId: String,
+): Pair<String, RouterConfigSnapshot> = withContext(Dispatchers.IO) {
+    val api = HubApi(prefs, baseUrl, token)
+    try {
+        return@withContext baseUrl to api.getRouterConfig()
+    } catch (error: HubHttpException) {
+        // Legacy standalone Hubs answer at the root, even without a registry.
+        // Only the gateway's explicit channel-required response needs discovery.
+        if (hubChannelId(baseUrl).isNotBlank() || error.statusCode != 400 ||
+            error.message != "multi_router_path_required"
+        ) throw error
+    }
+
+    val serial = cachedRouterSerialNumber(prefs)
+    val routes = parseRouterWorkspaces(api.requestJsonShort("/api/routers"))
+        .filter { it.basePath == "/r/${it.serverRouterId}" }
+    val trustedId = expectedServerId.takeUnless { it == DEFAULT_ROUTER_WORKSPACE_ID }.orEmpty()
+    val target = when {
+        trustedId.isNotBlank() -> routes.singleOrNull { row ->
+            row.serverRouterId.equals(trustedId, ignoreCase = true) &&
+                (serial.isBlank() || row.serialNumber.isBlank() || row.serialNumber == serial)
+        }
+        serial.isNotBlank() -> routes.singleOrNull { it.serialNumber == serial }
+        else -> routes.singleOrNull()
+    } ?: error("无法确认目标路由器，请在 Hub 地址中填写对应的 /r/ 路由通道")
+    val targetUrl = hubChannelRoot(baseUrl) + target.basePath
+    targetUrl to HubApi(prefs, targetUrl, token).getRouterConfig()
+}
+
 /**
  * 换到同一 Hub 根下的另一条通道时，目标还没有令牌就沿用当前这把。
  *

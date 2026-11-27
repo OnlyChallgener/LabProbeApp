@@ -600,7 +600,7 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
         }
     }
     var hubRoot: String
-        get() = if (usesLegacyDefault()) globalHubRoot else boundHubRoot
+        get() = if (usesLegacyDefault()) hubChannelRoot(globalHubRoot) else boundHubRoot
         set(v) {
             val clean = normalizeHubBaseUrl(v)
             if (usesLegacyDefault()) {
@@ -613,10 +613,14 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
             }
         }
     var routerHubId: String
-        get() = if (workspaceId.startsWith("local_") || usesLegacyDefault()) sp.getString("router_hub_id_v1", "").orEmpty()
-            else workspaceId
+        get() = when {
+            usesLegacyDefault() -> sp.getString("router_hub_id_v1", "").orEmpty().ifBlank { hubChannelId(globalHubRoot) }
+            workspaceId.startsWith("local_") -> sp.getString("router_hub_id_v1", "").orEmpty()
+            else -> workspaceId
+        }
         set(v) {
-            if (workspaceId.startsWith("local_") || usesLegacyDefault()) sp.edit().putString("router_hub_id_v1", v.trim()).apply()
+            if (usesLegacyDefault() || workspaceId.startsWith("local_"))
+                sp.edit().putString("router_hub_id_v1", v.trim().lowercase(Locale.ROOT)).apply()
         }
     /**
      * 这个工作区在 Hub 那一侧的真实标识（列表行的 serverRouterId）。
@@ -632,7 +636,7 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
             if (workspaceId.startsWith("local_"))
                 return withHubChannel(sp.getString("hub", "").orEmpty(), routerHubId)
             if (usesLegacyDefault()) {
-                val explicitRoute = sp.getString("router_hub_id_v1", "").orEmpty()
+                val explicitRoute = routerHubId
                 if (explicitRoute.isNotBlank()) return withHubChannel(hubRoot, explicitRoute)
                 val legacyId = RouterWorkspaceStore.legacyServerId(appContext, hubRoot)
                 val currentId = RouterWorkspaceStore.serverDefaultId(appContext, hubRoot)
@@ -1037,7 +1041,13 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
     fun saveConnectionSettings(address: String, appToken: String, dns: String, routeId: String,
                                router: RouterConfigUpdate?, expectedName: String) {
         val clean = validateHubTransportAddress(normalizeHubBaseUrl(address))
-        val effectiveRouteId = routeId.trim().ifBlank { hubChannelId(address) }
+        val addressRoute = hubChannelId(clean)
+        val settingRoute = routeId.trim().lowercase(Locale.ROOT)
+        require(addressRoute.isBlank() || settingRoute.isBlank() || addressRoute == settingRoute) {
+            "Hub 地址中的路由通道与路由标识不一致"
+        }
+        val effectiveRouteId = addressRoute.ifBlank { settingRoute }
+        require(effectiveRouteId.isBlank() || validRouterWorkspaceId(effectiveRouteId)) { "Hub 路由标识无效" }
         // 令牌留空表示「这把钥匙不换」。工作区身份是按 hubRoot+路由标识 派生的，把一台
         // 独立 Hub 迁到合并前端时身份必然改变，此时逼用户重打一次令牌没有安全收益：钥匙
         // 没变，变的只是它挂在哪个键下。合并前端本来就接受任意一把 owner 级 APP 钥匙。
@@ -2154,30 +2164,33 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         realtimeSmoother.pause()
     }
 
-    private suspend fun ensureHubIdentity(): Boolean = identityMutex.withLock {
+    internal suspend fun ensureHubIdentity(): Boolean = identityMutex.withLock {
         if (!ownsActiveWorkspace()) return@withLock false
         if (!prefs.pendingHubIdentity) return@withLock true
         try {
-            message = "设置已保存，正在校验新连接"
-            if (hubChannelId(prefs.hub).isBlank()) {
-                val workspaces = RouterWorkspaceApi(appContext, prefs).list()
-                val cachedSerial = cachedRouterSerialNumber(prefs)
-                val target = workspaces.singleOrNull { it.serialNumber.isNotBlank() && it.serialNumber == cachedSerial }
-                    ?: workspaces.singleOrNull { it.serverRouterId.equals(prefs.hubServerRouterId, ignoreCase = true) }
-                    ?: workspaces.singleOrNull { it.isDefault }
-                    ?: workspaces.singleOrNull()
-                if (target != null) prefs.routerHubId = target.serverRouterId
-            }
-            val hub = prefs.hub
+            val requestedHub = prefs.hub
             val token = prefs.token
-            val config = HubApi(prefs).getRouterConfig()
-            if (!ownsActiveWorkspace() || prefs.hub != hub || prefs.token != token) return@withLock false
+            val dns = prefs.hubDns
+            val expectedId = prefs.hubServerRouterId
+            message = "设置已保存，正在校验新连接"
+            // A cached gateway default is not an explicit selection for pending verification.
+            val verificationUrl = if (prefs.routerHubId.isBlank()) hubChannelRoot(requestedHub) else requestedHub
+            val (hub, config) = resolvePendingHubConfig(prefs, verificationUrl, token, expectedId)
+            if (!ownsActiveWorkspace() || prefs.hub != requestedHub || prefs.token != token ||
+                prefs.hubDns != dns || prefs.hubServerRouterId != expectedId || !prefs.pendingHubIdentity
+            ) return@withLock false
+            val channel = hubChannelId(hub)
+            val verifiedServerId = if (channel.isNotBlank() && expectedId == DEFAULT_ROUTER_WORKSPACE_ID) "" else expectedId
             check(config.name.isNotBlank() &&
-                workspaceRouterIdMatches(prefs.hubServerRouterId, config.routerId) &&
+                workspaceRouterIdMatches(verifiedServerId, config.routerId) &&
+                (channel.isBlank() || channel.equals(config.routerId, ignoreCase = true)) &&
                 workspaceMatchesRouterConfig(prefs.workspaceId,
                 prefs.routerFirmwareFamily, prefs.expectedHubRouterName, prefs.expectedHubRouterName, config.name)) {
                 "目标 Hub 与当前路由器不一致，请检查地址和令牌"
             }
+            if (channel.isNotBlank() && prefs.routerHubId != channel) prefs.routerHubId = channel
+            check(prefs.hub == hub) { "无法保存已确认的 Hub 路由通道" }
+            if (channel.isNotBlank()) prefs.hubServerRouterId = config.routerId
             prefs.verifiedHubBindingDigest = workspaceDigest(hub + "|" + token)
             prefs.pendingHubIdentity = false
             message = "设置已保存，正在连接"
