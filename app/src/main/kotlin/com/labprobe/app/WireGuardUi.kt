@@ -396,15 +396,18 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
     }
 
     suspend fun startClient(profile: WireGuardProfile): Boolean {
-        val privateKey = withContext(Dispatchers.IO) { store.privateKey(profile.id) }
-        return when (val result = controller.start(profile, privateKey, prefs)) {
+        val (savedProfile, privateKey) = withContext(Dispatchers.IO) {
+            val saved = wireGuardLocalStartProfile(profile, store.load().firstOrNull { it.id == profile.id })
+            saved to store.privateKey(saved.id)
+        }
+        return when (val result = controller.start(savedProfile, privateKey, prefs)) {
             WireGuardStartResult.Started -> {
-                message = "${profile.name} 已启动"
+                message = "${savedProfile.name} 已启动"
                 runtime = controller.status(prefs)
                 true
             }
             is WireGuardStartResult.PermissionRequired -> {
-                pendingStart = profile.also { vpnPermission.launch(result.intent) }
+                pendingStart = savedProfile.also { vpnPermission.launch(result.intent) }
                 false
             }
             is WireGuardStartResult.Failed -> {
@@ -515,10 +518,6 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                 if (serverState != null) {
                     serverConfig = serverState.config
                     gatewayState = serverState
-                    val runningProfile = profiles.firstOrNull { it.id == runtime.profileId }
-                    if (!serverState.config.enabled && runtime.running && runningProfile?.endpointSource != WireGuardEndpointSource.MANUAL) {
-                        runtime = controller.stop(prefs)
-                    }
                 }
             }
             serverPollTick++
@@ -753,8 +752,7 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
             if (group.isNotEmpty()) {
                 Text(title, style = LabTypography.SectionTitle, color = LabV2.Ink)
                 group.forEach { profile ->
-                    val isActive = runtime.running && runtime.profileId == profile.id &&
-                        (profile.endpointSource == WireGuardEndpointSource.MANUAL || serverConfig.enabled)
+                    val isActive = runtime.running && runtime.profileId == profile.id
                     WireGuardProfileCard(
                         profile = profile,
                         active = isActive,

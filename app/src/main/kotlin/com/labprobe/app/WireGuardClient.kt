@@ -24,6 +24,7 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.URI
 import java.util.UUID
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
@@ -294,6 +295,15 @@ internal fun wireGuardProfileError(profile: WireGuardProfile, privateKey: String
     profile.allowedIps.isEmpty() -> "请选择或填写路由网段"
     privateKey.isBlank() -> "客户端私钥不可用，请重新创建配置"
     else -> ""
+}
+
+/** Reopening the VPN permission prompt may leave the UI's copy one endpoint revision behind. */
+internal fun wireGuardLocalStartProfile(requested: WireGuardProfile, saved: WireGuardProfile?): WireGuardProfile {
+    requireNotNull(saved) { "该 WireGuard 配置已删除" }
+    require(saved.id == requested.id && saved.profileRevision == requested.profileRevision &&
+        saved.endpointSource == requested.endpointSource && saved.endpointBindingId == requested.endpointBindingId
+    ) { "WireGuard 配置已修改，请重新选择后连接" }
+    return saved
 }
 
 
@@ -2301,6 +2311,7 @@ class WireGuardHubApi(private val prefs: AppPrefs) {
                     .put("wanId", updateWan)
                     .put("endpoint", profile.endpoint)
                     .put("expectedEndpointRevision", row.optLong("endpointRevision", 0L))
+                if (wan.isNotBlank()) body.put("wanId", wan)
                 try {
                     requestText("/api/wireguard/endpoints/$id", "PATCH", body.toString())
                     return@withLock

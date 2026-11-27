@@ -338,6 +338,7 @@ private fun parseStunRule(json: JSONObject): StunRule {
         nativeMappingState = cleanApiText(json.optString("nativeMappingState", "pending")),
         nativeMappingMessage = cleanApiText(json.optString("nativeMappingMessage")),
         syncError = cleanApiText(json.optString("syncError")),
+        wanId = cleanApiText(json.optString("wanId")).lowercase(Locale.ROOT),
         runtime = StunRuntime(
             state = cleanApiText(runtime.optString("state", "stopped")),
             resolvedTarget = cleanApiText(runtime.optString("resolvedTarget")),

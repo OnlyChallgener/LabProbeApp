@@ -2,6 +2,7 @@ package com.labprobe.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
@@ -27,6 +28,30 @@ class WireGuardClientTest {
     private fun portProfile(source: WireGuardEndpointSource, port: Int = 51820, follows: Boolean? = null) =
         WireGuardProfile(id = "phone", name = "Phone", endpointSource = source,
             endpointHost = "vpn.example.com", endpointPort = port, followsServerPort = follows)
+
+    @Test
+    fun localStartUsesStoredStunEndpointWithoutRequiringHubBinding() {
+        val existing = portProfile(WireGuardEndpointSource.STUN).copy(serverPublicKey = "server-key")
+        val saved = existing.copy(endpointPort = 42137, endpointRevision = 2, endpointUpdateError = "Hub temporarily unavailable")
+        val start = wireGuardLocalStartProfile(existing, saved)
+        assertTrue(start.endpointBindingId.isBlank())
+        assertEquals(42137, start.endpointPort)
+        assertEquals("", wireGuardProfileError(start, "stored-key"))
+        assertTrue(wireGuardProfileError(start.copy(endpointHost = ""), "stored-key").isNotBlank())
+        assertTrue(wireGuardProfileError(start, "").isNotBlank())
+    }
+
+    @Test
+    fun localStartRejectsStoredProfileChangesWhileVpnPermissionWasOpen() {
+        val requested = portProfile(WireGuardEndpointSource.STUN).copy(endpointBindingId = "first-line")
+        assertThrows(IllegalArgumentException::class.java) { wireGuardLocalStartProfile(requested, null) }
+        assertThrows(IllegalArgumentException::class.java) {
+            wireGuardLocalStartProfile(requested, requested.copy(endpointBindingId = "other-line"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            wireGuardLocalStartProfile(requested, requested.copy(profileRevision = requested.profileRevision + 1))
+        }
+    }
 
     @Test
     fun gatewayPortChangesOnlyFollowingDdnsAndNeverManualOrStunPublicPorts() {
