@@ -9,6 +9,10 @@ private val HUB_CHANNEL_SUFFIX = Regex("/r/[A-Za-z0-9_-]{1,64}$")
 fun hubChannelRoot(raw: String): String =
     HUB_CHANNEL_SUFFIX.replace(normalizeHubBaseUrl(raw), "").trimEnd('/')
 
+/** Return the lowercase `/r/<id>` segment without treating it as a path suffix twice. */
+fun hubChannelId(raw: String): String =
+    HUB_CHANNEL_SUFFIX.find(normalizeHubBaseUrl(raw))?.value?.removePrefix("/r/")?.lowercase(Locale.ROOT).orEmpty()
+
 /**
  * 把通道段拼回根地址。`routerId` 一律转小写：网关的 routerId 校验是
  * `^[a-z][a-z0-9_-]{1,31}$`，而 nginx 的 location 区分大小写，`/r/BE50` 只会 404。

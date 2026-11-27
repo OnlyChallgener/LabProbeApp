@@ -113,7 +113,7 @@
 ## November 25 — STUN list card balance refinement
 
 - STUN cards reuse the mapping/favorite application recognition and icon presets. The header shows the application icon, rule title, service/protocol subtitle, a single-line status pill and the existing overflow menu.
-- The public endpoint is bold green text directly on the white card, followed by one forwarding route line. Do not repeat the forwarding-mode caption or add an endpoint background panel.
+- The public endpoint uses 16sp Medium green text directly on the white card, followed by one forwarding route line. The rule title uses 16sp ExtraBold so the address is not visually larger than its name. Long IPv6 addresses wrap without a line cap so the port remains visible. Do not repeat the forwarding-mode caption or add an endpoint background panel.
 - LabRelay proxy cards use a thin divider and one compact footer row with cumulative download/upload chips at left and history, quick-access and copy icons at right. Traffic values keep their units on one line and must not be labeled as realtime speed.
 - Router-direct cards place the endpoint/route block beside the same action icons, with no traffic chips, divider or empty footer. Card height follows content.
 - Action icons use uniform 32dp light rounded backgrounds. Preserve all existing callbacks, conditional quick-access behavior, real cumulative counters and long-address wrapping at 360dp and 393dp.

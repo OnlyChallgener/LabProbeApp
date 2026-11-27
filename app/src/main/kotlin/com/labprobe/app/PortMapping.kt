@@ -164,7 +164,15 @@ data class PortMapAgentInfo(
     val ageSeconds: Long = 0L,
     val lastSeenEpoch: Long = 0L,
     val revision: Long = 0L,
-)
+    val receivedAtEpoch: Long = 0L,
+    val stunStatusFresh: Boolean? = null,
+    val stunStatusAgeSeconds: Long? = null,
+    val relayDaemonHealthy: Boolean? = null,
+    val stunStatusError: String = "",
+) {
+    internal fun isOnlineAt(nowEpoch: Long): Boolean = online && receivedAtEpoch > 0L &&
+        nowEpoch - receivedAtEpoch in 0L..35L
+}
 
 data class PortMapHistoryPoint(
     val time: Long,

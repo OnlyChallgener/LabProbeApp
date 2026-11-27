@@ -22,6 +22,7 @@ internal data class OfficialCloudBinding(
     val projectName: String,
     val createTime: String,
     val meshSerials: List<String>,
+    val bindingVersion: Int = 1,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("serial", serial)
@@ -29,6 +30,7 @@ internal data class OfficialCloudBinding(
         put("projectName", projectName)
         put("createTime", createTime)
         put("meshSerials", JSONArray(meshSerials))
+        put("bindingVersion", bindingVersion)
     }
 }
 
@@ -72,11 +74,13 @@ internal class OfficialCloudClient(
 
     @Synchronized
     override fun login(account: String, password: String): OfficialCloudSession {
-        val data = request("POST", "/api/v1/base/homeUser/accountPasswordLogin", body = JSONObject()
+        val data = request("POST", "/api/v1/base/homeUser/accountPasswordLogin", login = true, body = JSONObject()
             .put("account", account.trim()).put("password", password))
         val token = data.optString("token").trim()
-        if (token.isBlank()) throw OfficialCloudException("official_auth_required", "官方账号登录失败")
-        return OfficialCloudSession(account.trim(), token, data.optLong("expireTime", 0L).coerceAtLeast(0L))
+        if (token.isBlank()) throw OfficialCloudException("official_response_invalid", "官方登录响应缺少有效授权")
+        val expiry = requireKnownExpiry(data)
+        if (expiry <= System.currentTimeMillis()) throw OfficialCloudException("official_token_expired", "官方账号授权已过期，请重新登录")
+        return OfficialCloudSession(account.trim(), token, expiry)
     }
 
     @Synchronized
@@ -85,8 +89,10 @@ internal class OfficialCloudClient(
         val token = data.optString("token").ifBlank { session.token }
         if (token.isBlank()) throw OfficialCloudException("official_auth_required", "官方账号刷新失败")
         val expiry = if (data.has("expireTime") && !data.isNull("expireTime")) {
-            data.optLong("expireTime", 0L).coerceAtLeast(0L)
+            requireKnownExpiry(data)
         } else session.expireTime
+        if (expiry <= 0L) throw OfficialCloudException("official_expiry_unknown", "官方账号有效期未知，请重新授权")
+        if (expiry <= System.currentTimeMillis()) throw OfficialCloudException("official_token_expired", "官方账号授权已过期，请重新授权")
         return session.copy(token = token, expireTime = expiry)
     }
 
@@ -127,37 +133,44 @@ internal class OfficialCloudClient(
 
     fun routers(session: OfficialCloudSession, projectId: String): JSONObject {
         val day = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
-        val data = request("POST", "/homewlan/homeAp/getDeviceInfoList2", token = session.token,
+        return request("POST", "/homewlan/homeAp/getDeviceInfoList2", token = session.token,
             binding = OfficialCloudBinding("", projectId, "", "", emptyList()),
             body = JSONObject().put("day", day))
-        if (data.optJSONArray("apList") == null) {
-            throw OfficialCloudException("official_response_invalid", "无法核对官方路由器归属")
-        }
-        return data
     }
 
     override fun discoverBinding(session: OfficialCloudSession, serial: String): OfficialCloudBinding {
         val target = serial.trim().uppercase()
         if (target.isBlank()) throw OfficialCloudException("official_router_mismatch", "尚未确认当前路由器身份")
         val matches = mutableListOf<OfficialCloudBinding>()
+        var consideredProjects = 0
+        var readableProjects = 0
         for (project in projects(session)) {
             val projectId = project.optString("buildingId").trim()
             if (projectId.isBlank()) continue
+            consideredProjects++
             val data = routers(session, projectId)
+            val rows = data.optJSONArray("apList")
+            if (rows == null) {
+                if (data.optString("mainAp").trim().uppercase() == target) {
+                    throw OfficialCloudException("official_response_invalid", "目标官方项目缺少路由器列表，无法确认归属")
+                }
+                continue
+            }
+            readableProjects++
             if (data.optString("mainAp").trim().uppercase() != target) continue
-            val ap = data.optJSONArray("apList")?.let { rows ->
-                (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
-                    .firstOrNull { it.optString("sn").trim().uppercase() == target }
-            } ?: continue
+            val ap = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                .firstOrNull { it.optString("sn").trim().uppercase() == target }
+                ?: throw OfficialCloudException("official_response_invalid", "目标官方项目未包含当前路由器，无法确认归属")
             val createTime = ap.optString("createTime").trim().replace('T', ' ').take(19)
             if (!Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}").matches(createTime)) {
                 throw OfficialCloudException("official_response_invalid", "官方路由器创建时间异常")
             }
-            val mesh = data.optJSONArray("apList")?.let { rows ->
-                (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
-                    .map { it.optString("sn").trim().uppercase() }.filter { it.isNotBlank() }.distinct()
-            }.orEmpty()
+            val mesh = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                .map { it.optString("sn").trim().uppercase() }.filter { it.isNotBlank() }.distinct()
             matches += OfficialCloudBinding(target, projectId, project.optString("name").trim(), createTime, mesh)
+        }
+        if (consideredProjects > 0 && readableProjects == 0) {
+            throw OfficialCloudException("official_response_invalid", "官方项目均缺少路由器列表，无法核对归属")
         }
         if (matches.size != 1 || matches.map { it.projectId }.distinct().size != 1) {
             throw OfficialCloudException("official_router_mismatch", "官方账号未唯一匹配当前路由器")
@@ -223,11 +236,12 @@ internal class OfficialCloudClient(
         token: String = "",
         binding: OfficialCloudBinding? = null,
         body: JSONObject? = null,
+        login: Boolean = false,
     ): JSONObject = request(method, HttpUrl.Builder().apply {
         scheme("https")
         host("shinyaapp.ruijie.com.cn")
         if (!path.startsWith("/")) addPathSegment(path) else addPathSegments(path.removePrefix("/"))
-    }.build(), token, binding, body)
+    }.build(), token, binding, body, login)
 
     private fun request(
         method: String,
@@ -235,6 +249,7 @@ internal class OfficialCloudClient(
         token: String,
         binding: OfficialCloudBinding?,
         body: JSONObject? = null,
+        login: Boolean = false,
     ): JSONObject {
         val builder = Request.Builder().url(url)
             .header("Accept", "application/json")
@@ -250,21 +265,32 @@ internal class OfficialCloudClient(
             http.newCall(builder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val code = if (response.code == 401 || response.code == 403) "official_auth_required" else "official_request_rejected"
-                    throw OfficialCloudException(code, if (code == "official_auth_required") "官方账号授权已失效，请重新授权" else "官方服务未接受此次操作")
+                    val errorCode = when {
+                        login && (response.code == 401 || response.code == 403) -> "official_credentials_invalid"
+                        response.code == 401 || response.code == 403 -> "official_auth_required"
+                        response.code >= 500 -> "official_unavailable"
+                        else -> "official_service_error"
+                    }
+                    throw OfficialCloudException(errorCode, when (errorCode) {
+                        "official_credentials_invalid" -> "官方账号或密码错误"
+                        "official_auth_required" -> "官方账号授权已失效，请重新授权"
+                        "official_unavailable" -> "官方服务暂时不可用"
+                        else -> "官方服务异常，请稍后重试"
+                    })
                 }
                 val root = JSONObject(raw)
                 val code = root.optString("code")
                 if (code != "0") {
                     val errorCode = when (code) {
-                        "401", "403" -> "official_auth_required"
+                        "401", "403" -> if (login) "official_credentials_invalid" else "official_auth_required"
                         "500" -> "official_unavailable"
-                        else -> "official_request_rejected"
+                        else -> "official_service_error"
                     }
                     throw OfficialCloudException(errorCode, when (errorCode) {
+                        "official_credentials_invalid" -> "官方账号或密码错误"
                         "official_auth_required" -> "官方账号授权已失效，请重新授权"
                         "official_unavailable" -> "官方服务暂时不可用"
-                        else -> "官方服务未接受此次操作"
+                        else -> "官方服务异常，请稍后重试"
                     })
                 }
                 root.optJSONObject("data") ?: JSONObject()
@@ -275,6 +301,21 @@ internal class OfficialCloudClient(
             throw OfficialCloudException("official_connection_pending", "官方服务连接失败，请稍后重试")
         }
     }
+}
+
+private fun requireKnownExpiry(data: JSONObject): Long {
+    val value = data.opt("expireTime")
+    if (value == null || value == JSONObject.NULL || (value is String && value.isBlank())) {
+        throw OfficialCloudException("official_expiry_unknown", "官方账号有效期未知，请重新授权")
+    }
+    val expiry = when (value) {
+        is Number -> value.toString().toLongOrNull()
+        is String -> value.trim().toLongOrNull()
+        else -> null
+    }
+    if (expiry == null) throw OfficialCloudException("official_response_invalid", "官方账号有效期格式异常")
+    if (expiry <= 0L) throw OfficialCloudException("official_expiry_unknown", "官方账号有效期未知或已失效，请重新授权")
+    return expiry
 }
 
 internal fun compactMac(value: String): String = value.replace(":", "").replace("-", "").trim().uppercase()
@@ -309,7 +350,11 @@ internal class OfficialMembershipSync(
 ) {
     fun add(mac: String, name: String): OfficialNativeConfirmation? {
         val session = store.get() ?: return null
-        val existing = runBlocking { accountRepository().status(verify = false) }
+        val existing = try {
+            runBlocking { accountRepository().status(verify = false) }
+        } catch (_: Exception) {
+            return null
+        }
         val existingRow = existing.routers.firstOrNull { it.routerId == prefs.workspaceId }
             ?: existing.routers.firstOrNull { it.matched }
             ?: return null
@@ -329,7 +374,11 @@ internal class OfficialMembershipSync(
 
     fun remove(macs: Collection<String>, uid: String): OfficialNativeConfirmation? {
         val session = store.get() ?: return null
-        val existing = runBlocking { accountRepository().status(verify = false) }
+        val existing = try {
+            runBlocking { accountRepository().status(verify = false) }
+        } catch (_: Exception) {
+            return null
+        }
         val existingRow = existing.routers.firstOrNull { it.routerId == prefs.workspaceId }
             ?: existing.routers.firstOrNull { it.matched }
             ?: return null

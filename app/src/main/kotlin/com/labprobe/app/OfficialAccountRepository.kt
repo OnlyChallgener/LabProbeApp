@@ -26,7 +26,7 @@ data class OfficialRouterAuthorization(
 ) {
     internal fun cloudBinding(): OfficialCloudBinding? {
         if (serialNumber.isBlank() || projectId.isBlank() || bindingVersion <= 0) return null
-        return OfficialCloudBinding(serialNumber, projectId, projectName, createTime, meshSerials)
+        return OfficialCloudBinding(serialNumber, projectId, projectName, createTime, meshSerials, bindingVersion)
     }
 }
 
@@ -155,7 +155,7 @@ internal class OfficialAccountRepository(
     }
 
     private fun refreshIfNeeded(session: OfficialCloudSession): OfficialCloudSession {
-        if (session.expireTime <= 0L || session.expireTime > System.currentTimeMillis() + 60_000L) return session
+        if (session.expireTime > System.currentTimeMillis() + 60_000L) return session
         return cloud.refresh(session).also(store::set)
     }
 
@@ -163,12 +163,17 @@ internal class OfficialAccountRepository(
         val status = request("/api/official-account?verify=0", "GET", null)
         val snapshot = parse(status)
         if (snapshot.state == "unsupported") return snapshot
+        if (session.expireTime <= 0L) {
+            throw IllegalStateException("官方账号有效期未知，请重新授权后再绑定")
+        }
         val bindings = JSONArray()
         val errors = mutableListOf<String>()
         for (row in snapshot.routers) {
             if (row.serialNumber.isBlank()) continue
             try {
-                bindings.put(cloud.discoverBinding(session, row.serialNumber).toJson().apply {
+                val nextVersion = if (row.bindingVersion == Int.MAX_VALUE) 1 else row.bindingVersion.coerceAtLeast(0) + 1
+                bindings.put(cloud.discoverBinding(session, row.serialNumber)
+                    .copy(bindingVersion = nextVersion).toJson().apply {
                     put("account", session.account)
                     put("accountFingerprint", fingerprint(session.account))
                     put("expireTime", session.expireTime)

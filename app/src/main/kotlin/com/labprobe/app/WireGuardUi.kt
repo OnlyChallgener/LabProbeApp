@@ -122,6 +122,33 @@ private fun wireGuardMessageColor(value: String): Color = when {
     else -> LabV2.InkMuted
 }
 
+internal enum class WireGuardTunnelEvidence { NONE, LOCAL, SERVER, BOTH }
+
+internal fun wireGuardTunnelEvidence(
+    running: Boolean,
+    localHandshakeAtMillis: Long,
+    serverHandshakeAtSeconds: Long?,
+    nowMillis: Long = System.currentTimeMillis(),
+): WireGuardTunnelEvidence {
+    if (!running) return WireGuardTunnelEvidence.NONE
+    val localFresh = localHandshakeAtMillis > 0L && nowMillis - localHandshakeAtMillis in 0L..180_000L
+    val serverAtMillis = serverHandshakeAtSeconds?.takeIf { it > 0L }?.times(1_000L) ?: 0L
+    val serverFresh = serverAtMillis > 0L && nowMillis - serverAtMillis in 0L..180_000L
+    return when {
+        localFresh && serverFresh -> WireGuardTunnelEvidence.BOTH
+        localFresh -> WireGuardTunnelEvidence.LOCAL
+        serverFresh -> WireGuardTunnelEvidence.SERVER
+        else -> WireGuardTunnelEvidence.NONE
+    }
+}
+
+internal fun wireGuardEvidenceLabel(evidence: WireGuardTunnelEvidence): String = when (evidence) {
+    WireGuardTunnelEvidence.BOTH -> "本机与服务端均已握手"
+    WireGuardTunnelEvidence.LOCAL -> "本机已握手；服务端尚未确认"
+    WireGuardTunnelEvidence.SERVER -> "服务端已握手；本机统计尚未确认"
+    WireGuardTunnelEvidence.NONE -> "本机与服务端均未确认握手"
+}
+
 internal fun wireGuardRemoteMutationStatus(
     action: String,
     result: WireGuardRemoteMutationResult<*>,
@@ -169,6 +196,7 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
     var message by remember { mutableStateOf("") }
     var stunRules by remember { mutableStateOf<List<StunRule>>(emptyList()) }
     var serverConfig by remember { mutableStateOf(WireGuardServerConfig()) }
+    var gatewayState by remember { mutableStateOf<WireGuardServerState?>(null) }
     var showServerSettings by remember { mutableStateOf(false) }
     var editorClientPublicKey by remember { mutableStateOf("") }
     var gatewayVerificationPending by remember { mutableStateOf(false) }
@@ -178,8 +206,10 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
     var gatewayAppliedThisAttempt by remember { mutableStateOf(false) }
     /** Timestamp of the moment a managed tunnel came up without any handshake. */
     var handshakeWatchSince by remember { mutableStateOf(0L) }
-    val handshaked = runtime.running && runtime.latestHandshakeAt > 0L &&
-        System.currentTimeMillis() - runtime.latestHandshakeAt < 180_000L
+    val tunnelEvidence = wireGuardTunnelEvidence(
+        runtime.running, runtime.latestHandshakeAt, gatewayState?.latestHandshakeAt,
+    )
+    val handshaked = tunnelEvidence != WireGuardTunnelEvidence.NONE
     // 打通 CGNAT 的第一包 UDP 常会丢，wg 后端要重发几次 handshake initiation 才成；
     // 15 秒就报「一直握不上手」等于在用户刚点连接时就判死，这里留 30 秒余量。
     val noHandshakeTooLong = handshakeWatchSince > 0L && System.currentTimeMillis() - handshakeWatchSince > 30_000L
@@ -239,6 +269,7 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
         val launched = operations.launch(WIREGUARD_GATEWAY_TARGET, "正在刷新网关状态…") { report ->
             val state = wireGuardHubApi.loadServerState()
             serverConfig = state.config
+            gatewayState = state
             val desired = pendingGatewayConfig
             val hubMatchesDesired = desired == null || wireGuardServerConfigMatchesDesired(state.config, desired)
             if (!hubMatchesDesired) {
@@ -268,7 +299,10 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
 
     LaunchedEffect(store) {
         reload()
-        runCatching { wireGuardHubApi.loadServerConfig() }.onSuccess { serverConfig = it }
+        runCatching { wireGuardHubApi.loadServerState() }.onSuccess {
+            serverConfig = it.config
+            gatewayState = it
+        }
     }
 
     LaunchedEffect(operation?.completedVersion) {
@@ -384,48 +418,56 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
         if (!startCheckInProgress && sharedOperation?.running != true) requestedStart = profile
     }
 
-    suspend fun refreshManagedProfileForStart(profile: WireGuardProfile): WireGuardProfile {
-        val serverState = wireGuardHubApi.loadServerState()
-        require(serverState.config.enabled) { "WireGuard 网关已停用，请先启用网关" }
-        require(serverState.config.serverPublicKey.isNotBlank()) { "Agent 服务端公钥尚未就绪，请稍后重试" }
-        serverConfig = serverState.config
-        var latest = withContext(Dispatchers.IO) { store.load() }.firstOrNull { it.id == profile.id } ?: profile
-        latest = latest.copy(serverPublicKey = serverState.config.serverPublicKey)
-        latest = applyWireGuardServerConfig(latest, serverState.config.listenPort, serverState.config.mtu, latest.endpointPort)
-        when (latest.endpointSource) {
-            WireGuardEndpointSource.STUN -> {
-                val snapshot = StunApi(prefs).list()
-                require(snapshot.rulesLoaded) { "STUN 规则尚未完整加载，请稍后重试" }
-                val routerIp = wireGuardHubApi.loadRouterLanIp().ifBlank { prefs.wgHomeLanIpv4 }
-                require(routerIp.isNotBlank() && routerIp != "127.0.0.1") { "无法确认当前路由器 LAN 地址" }
-                prefs.wgHomeLanIpv4 = routerIp
-                val current = withContext(Dispatchers.IO) { store.load() }
-                WireGuardEndpointCoordinator.applyStunSnapshot(
-                    store, current, snapshot.rules, serverState.config.listenPort, routerIp,
+    suspend fun refreshManagedProfileForStart(profile: WireGuardProfile): WireGuardManagedStartPreparation {
+        val local = withContext(Dispatchers.IO) { store.load() }.firstOrNull { it.id == profile.id } ?: profile
+        var refreshedServerConfig: WireGuardServerConfig? = null
+        val preparation = prepareWireGuardManagedProfileForStart(
+            original = local,
+            loadServerState = { wireGuardHubApi.loadServerState().also { refreshedServerConfig = it.config } },
+            refreshEndpoint = { latest ->
+                when (latest.endpointSource) {
+                    WireGuardEndpointSource.STUN -> {
+                        val snapshot = StunApi(prefs).list()
+                        require(snapshot.rulesLoaded) { "STUN 规则尚未完整加载，请稍后重试" }
+                        val routerIp = wireGuardHubApi.loadRouterLanIp().ifBlank { prefs.wgHomeLanIpv4 }
+                        require(routerIp.isNotBlank() && routerIp != "127.0.0.1") { "无法确认当前路由器 LAN 地址" }
+                        prefs.wgHomeLanIpv4 = routerIp
+                        val current = withContext(Dispatchers.IO) { store.load() }
+                        val listenPort = refreshedServerConfig?.listenPort ?: latest.endpointPort
+                        WireGuardEndpointCoordinator.applyStunSnapshot(
+                            store, current, snapshot.rules, listenPort, routerIp,
+                        ).firstOrNull { it.id == latest.id } ?: latest
+                    }
+                    WireGuardEndpointSource.DDNS -> {
+                        routerRepository.refreshLabProbeDdns(false)
+                        routerRepository.refreshDdns(false)
+                        val current = withContext(Dispatchers.IO) { store.load() }
+                        WireGuardEndpointCoordinator.applyDdnsSnapshot(
+                            store,
+                            current,
+                            labProbeDdns.value?.records.orEmpty(),
+                            nativeDdns.value.orEmpty(),
+                        ).firstOrNull { it.id == latest.id } ?: latest
+                    }
+                    WireGuardEndpointSource.MANUAL -> latest
+                }
+            },
+            patchEndpoint = { wireGuardHubApi.patchManagedEndpoint(it) },
+        )
+        preparation.serverState?.let {
+            serverConfig = it.config
+            gatewayState = it
+        }
+        if (preparation.serverState?.config?.serverPublicKey?.isNotBlank() == true) {
+            withContext(Dispatchers.IO) {
+                store.applyProvisioningResult(
+                    preparation.profile.id,
+                    preparation.serverState.config.serverPublicKey,
+                    preparation.profile.endpointBindingId,
                 )
             }
-            WireGuardEndpointSource.DDNS -> {
-                routerRepository.refreshLabProbeDdns(false)
-                routerRepository.refreshDdns(false)
-                val current = withContext(Dispatchers.IO) { store.load() }
-                WireGuardEndpointCoordinator.applyDdnsSnapshot(
-                    store,
-                    current,
-                    labProbeDdns.value?.records.orEmpty(),
-                    nativeDdns.value.orEmpty(),
-                )
-            }
-            WireGuardEndpointSource.MANUAL -> Unit
         }
-        latest = withContext(Dispatchers.IO) { store.load() }.firstOrNull { it.id == profile.id } ?: latest
-        withContext(Dispatchers.IO) {
-            store.applyProvisioningResult(latest.id, serverState.config.serverPublicKey, latest.endpointBindingId)
-        }
-        latest = withContext(Dispatchers.IO) { store.load() }.first { it.id == latest.id }
-        if (latest.endpoint != profile.endpoint || latest.endpointUpdateError.isNotBlank()) {
-            wireGuardHubApi.patchManagedEndpoint(latest)
-        }
-        return latest
+        return preparation
     }
 
     LaunchedEffect(requestedStart) {
@@ -442,13 +484,11 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                 }
                 report("正在刷新网关与端点…")
                 val refreshed = refreshManagedProfileForStart(profile)
-                if (refreshed.endpointSource == WireGuardEndpointSource.STUN) {
-                    require(refreshed.endpointBindingId.isNotBlank()) {
-                        "STUN 绑定尚未就绪，请先保存并同步配置"
-                    }
+                report("正在启动 ${refreshed.profile.name}…")
+                val started = startClient(refreshed.profile)
+                if (started && refreshed.usedCachedConfiguration) {
+                    message = "${profile.name} 已启动；Hub/端点刷新未完成，本次使用本机保存的有效配置"
                 }
-                report("正在启动 ${refreshed.name}…")
-                val started = startClient(refreshed)
                 report(if (started) "${profile.name} 已启动" else "等待系统 VPN 授权")
             } finally {
                 startCheckInProgress = false
@@ -463,8 +503,9 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
             runtime = controller.status(prefs)
             val managedTunnel = runtime.running &&
                 profiles.firstOrNull { it.id == runtime.profileId }?.endpointSource != WireGuardEndpointSource.MANUAL
-            val handshakeFresh = runtime.latestHandshakeAt > 0L &&
-                System.currentTimeMillis() - runtime.latestHandshakeAt < 180_000L
+            val handshakeFresh = wireGuardTunnelEvidence(
+                runtime.running, runtime.latestHandshakeAt, gatewayState?.latestHandshakeAt,
+            ) != WireGuardTunnelEvidence.NONE
             handshakeWatchSince = when {
                 !managedTunnel || handshakeFresh -> 0L
                 else -> if (handshakeWatchSince > 0L) handshakeWatchSince else System.currentTimeMillis()
@@ -473,6 +514,7 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                 val serverState = runCatching { wireGuardHubApi.loadServerState() }.getOrNull()
                 if (serverState != null) {
                     serverConfig = serverState.config
+                    gatewayState = serverState
                     val runningProfile = profiles.firstOrNull { it.id == runtime.profileId }
                     if (!serverState.config.enabled && runtime.running && runningProfile?.endpointSource != WireGuardEndpointSource.MANUAL) {
                         runtime = controller.stop(prefs)
@@ -591,12 +633,19 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("客户端连接", style = LabTypography.CardTitle)
+                    val serverHandshakeText = gatewayState?.latestHandshakeAt?.let { formatHandshakeTime(it * 1_000L) }.orEmpty()
                     Text(
                         when {
                             runtime.otherWorkspaceActive -> "另一台路由器的隧道正在连接；启动本路由配置会切换隧道"
                             !runtime.running -> "未连接 · 同一时间只启用一个配置"
-                            !runtime.statsAvailable -> "已连接 · 流量统计要重新连接后才能恢复"
-                            isHandshaked -> "已握手 (${formatHandshakeTime(runtime.latestHandshakeAt)}) · ${formatWireGuardBytes(runtime.receivedBytes)} 下行 / ${formatWireGuardBytes(runtime.sentBytes)} 上行"
+                            tunnelEvidence != WireGuardTunnelEvidence.NONE -> {
+                                val evidenceTime = when (tunnelEvidence) {
+                                    WireGuardTunnelEvidence.SERVER, WireGuardTunnelEvidence.BOTH -> serverHandshakeText
+                                    else -> formatHandshakeTime(runtime.latestHandshakeAt)
+                                }
+                                "${wireGuardEvidenceLabel(tunnelEvidence)} ($evidenceTime) · ${formatWireGuardBytes(runtime.receivedBytes)} 下行 / ${formatWireGuardBytes(runtime.sentBytes)} 上行"
+                            }
+                            !runtime.statsAvailable -> "已连接 · 流量统计与本机握手待重新连接恢复；${wireGuardEvidenceLabel(tunnelEvidence)}"
                             else -> "正在尝试握手… (未收到服务端回包，请排查密钥/端口/网络) · 发送 ${formatWireGuardBytes(runtime.sentBytes)}"
                         },
                         style = LabTypography.Caption.copy(color = when {
@@ -710,6 +759,8 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                         profile = profile,
                         active = isActive,
                         runtime = if (isActive) runtime else null,
+                        serverHandshaked = isActive && tunnelEvidence in setOf(WireGuardTunnelEvidence.SERVER, WireGuardTunnelEvidence.BOTH),
+                        serverHandshakeAt = gatewayState?.latestHandshakeAt,
                         handshakeTimedOut = noHandshakeTooLong,
                         operation = visibleOperation?.takeIf { it.targetId.endsWith(":${profile.id}") },
                         onDismissOperation = ::dismissOperationStatus,
@@ -989,11 +1040,9 @@ fun WireGuardScreen(prefs: AppPrefs, onBack: () -> Unit) {
                 val launched = operations.launch(wireGuardConnectTarget(profile.id), "正在启用 WireGuard 网关…") { report ->
                     startCheckInProgress = true
                     try {
-                        if (profile.endpointSource == WireGuardEndpointSource.STUN) {
-                            require(profile.endpointBindingId.isNotBlank()) { "STUN 绑定尚未就绪，请先保存并同步配置" }
-                        }
                         val state = wireGuardHubApi.enableServerAndAwaitReady()
                         serverConfig = state.config
+                        gatewayState = state
                         report("网关已启用，正在启动 ${profile.name}…")
                         val started = startClient(profile)
                         report(if (started) "网关已启用，${profile.name} 已启动" else "网关已启用，等待系统 VPN 授权")
@@ -1210,6 +1259,8 @@ private fun WireGuardProfileCard(
     profile: WireGuardProfile,
     active: Boolean,
     runtime: WireGuardRuntimeStatus? = null,
+    serverHandshaked: Boolean = false,
+    serverHandshakeAt: Long? = null,
     handshakeTimedOut: Boolean = false,
     operation: NetworkOperationState? = null,
     onDismissOperation: () -> Unit = {},
@@ -1223,7 +1274,7 @@ private fun WireGuardProfileCard(
     val isHandshaked = active && runtime != null && runtime.latestHandshakeAt > 0L && (System.currentTimeMillis() - runtime.latestHandshakeAt) < 180_000L
     // 换进程认回来的隧道拿不到官方后端的统计：0B / 无握手时间不等于没连上。
     val statsUnknown = active && runtime?.statsAvailable == false
-    val linkOk = isHandshaked || statsUnknown
+    val linkOk = isHandshaked || serverHandshaked || statsUnknown
     LabCoreCard {
         // Only the read-only body is clickable. Action buttons below are siblings,
         // so tapping Connect, Stop, or Edit cannot open the details dialog.
@@ -1269,7 +1320,9 @@ private fun WireGuardProfileCard(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         when {
-                            isHandshaked -> "已握手 (${formatHandshakeTime(runtime.latestHandshakeAt)})"
+                            isHandshaked && serverHandshaked -> "已握手 (本机 / 服务端 ${formatHandshakeTime((serverHandshakeAt ?: 0L) * 1_000L)})"
+                            serverHandshaked -> "服务端已握手 (${formatHandshakeTime((serverHandshakeAt ?: 0L) * 1_000L)})"
+                            isHandshaked -> "本机已握手 (${formatHandshakeTime(runtime.latestHandshakeAt)})；服务端待确认"
                             statsUnknown -> "已连接 · 流量统计待重新连接恢复"
                             connectFailed -> "连接失败 (未收到服务端回包)"
                             else -> "正在握手 (等待服务端响应…)"

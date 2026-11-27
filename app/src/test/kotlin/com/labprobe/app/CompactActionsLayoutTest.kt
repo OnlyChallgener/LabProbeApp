@@ -16,7 +16,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import org.junit.Assert.assertFalse
@@ -168,6 +170,10 @@ class CompactActionsLayoutTest {
         }
         compose.waitForIdle()
         assertFullyVisible(endpoint)
+        val endpointLayouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(endpoint).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(endpointLayouts) }
+        assertEquals(16f, endpointLayouts.single().layoutInput.style.fontSize?.value ?: -1f, 0.01f)
+        assertEquals(FontWeight.Medium, endpointLayouts.single().layoutInput.style.fontWeight)
         assertFullyVisible(route)
         assertSingleLine("地址已获取")
         compose.onNodeWithContentDescription("地址记录").assertIsDisplayed()

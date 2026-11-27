@@ -664,14 +664,20 @@ class RealChildInternetRepository internal constructor(
                 val payload = withContext(Dispatchers.IO) {
                     api.usageReportPayload(uid, device?.summary?.macAddresses ?: emptySet(), date = date, days = 1)
                 }
-                val (usage, keys) = withContext(Dispatchers.IO) {
-                    check(parseChildGuardUsageReport(payload).stats.date == date) { "报告日期不匹配，请稍后刷新" }
+                val parsed = withContext(Dispatchers.IO) { parseChildGuardUsageReport(payload) }
+                check(parsed.stats.date == date) { "报告日期不匹配，请稍后刷新" }
+                if (parsed.isUsageUnavailable()) {
+                    updateDevice(uid) { it.copy(usageError = "统计暂时不可用，已保留上次数据") }
+                    onResult(Result.failure(IllegalStateException("统计暂时不可用，已保留上次数据")))
+                    return@launch
+                }
+                val keys = withContext(Dispatchers.IO) {
                     cache.write(usageCacheKey(uid, date), payload.toString())
-                    parseChildGuardUsageReport(payload).today to cacheKeyList()
+                    cacheKeyList()
                 }
                 if (expected != revision) return@launch
                 cacheKeys = keys
-                setDayUsage(uid, date, usage)
+                setDayUsage(uid, date, parsed.today)
                 onResult(Result.success(Unit))
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (error: Exception) {
@@ -757,11 +763,15 @@ class RealChildInternetRepository internal constructor(
      * 三条路都汇到这里），所以缓存回放和实况永远不会长成两副样子。
      */
     private suspend fun applyUsage(uid: String, payload: JSONObject) {
-        val (report, keys) = withContext(Dispatchers.IO) {
-            val parsed = parseChildGuardUsageReport(payload)
-            val date = parsed.stats.date.ifBlank { childGuardStatisticsDate() }
+        val report = withContext(Dispatchers.IO) { parseChildGuardUsageReport(payload) }
+        if (report.isUsageUnavailable()) {
+            updateDevice(uid) { it.copy(usageError = "统计暂时不可用，已保留上次数据") }
+            return
+        }
+        val keys = withContext(Dispatchers.IO) {
+            val date = report.stats.date.ifBlank { childGuardStatisticsDate() }
             cache.write(usageCacheKey(uid, date), payload.toString())
-            parsed to cacheKeyList()
+            cacheKeyList()
         }
         cacheKeys = keys
         updateDevice(uid) { it.withUsage(report) }
@@ -779,7 +789,7 @@ class RealChildInternetRepository internal constructor(
     }
 
     private fun applyCachedReportToState(uid: String, report: ChildGuardUsageReport): Boolean {
-        if (report.stats.date != childGuardStatisticsDate()) return false
+        if (report.stats.date != childGuardStatisticsDate() || report.isUsageUnavailable()) return false
         var visible = false
         updateDevice(uid) { current ->
             visible = true
@@ -950,6 +960,9 @@ internal fun guardStatus(blocked: Boolean, plans: List<DeviceGuardPlan>): GuardS
     plans.any { it.enabled } -> GuardStatus.GUARDED
     else -> GuardStatus.UNRESTRICTED
 }
+
+internal fun ChildGuardUsageReport.isUsageUnavailable(): Boolean =
+    source == "empty" && !stats.hasData && (stats.lastSampleAtEpoch ?: 0L) <= 0L
 
 /**
  * 上网报告写入设备状态的唯一入口：缓存回放与实时抓取都走这里，

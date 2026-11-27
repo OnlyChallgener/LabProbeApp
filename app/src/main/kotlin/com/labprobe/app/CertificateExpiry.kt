@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -284,7 +285,15 @@ internal data class CertificateFileSelection(
     val certificate: Uri?,
     val privateKey: Uri?,
     val chain: Uri?,
+    val certificateName: String = "",
+    val privateKeyName: String = "",
+    val chainName: String = "",
 )
+
+internal fun certificateDisplayName(context: Context, uri: Uri): String =
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    } ?: uri.lastPathSegment.orEmpty()
 
 internal suspend fun readCertificateFile(context: Context, uri: Uri): ByteArray = withContext(Dispatchers.IO) {
     val output = java.io.ByteArrayOutputStream()
@@ -339,24 +348,39 @@ internal fun CertificateFileSelector(
     selection: CertificateFileSelection?,
     onSelectionChange: (CertificateFileSelection?) -> Unit,
     enabled: Boolean = true,
+    certificateLabel: String = "选择证书文件（PEM / CRT）",
 ) {
+    val context = LocalContext.current
     val certificatePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { certificate ->
-        if (certificate != null) onSelectionChange(CertificateFileSelection(certificate, selection?.privateKey, selection?.chain))
+        if (certificate != null) onSelectionChange(CertificateFileSelection(
+            certificate, selection?.privateKey, selection?.chain,
+            certificateDisplayName(context, certificate), selection?.privateKeyName.orEmpty(), selection?.chainName.orEmpty(),
+        ))
     }
     val keyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { privateKey ->
-        if (privateKey != null) onSelectionChange(CertificateFileSelection(selection?.certificate, privateKey, selection?.chain))
+        if (privateKey != null) onSelectionChange(CertificateFileSelection(
+            selection?.certificate, privateKey, selection?.chain,
+            selection?.certificateName.orEmpty(), certificateDisplayName(context, privateKey), selection?.chainName.orEmpty(),
+        ))
     }
     val chainPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { chain ->
-        if (chain != null) onSelectionChange(CertificateFileSelection(selection?.certificate, selection?.privateKey, chain))
+        if (chain != null) onSelectionChange(CertificateFileSelection(
+            selection?.certificate, selection?.privateKey, chain,
+            selection?.certificateName.orEmpty(), selection?.privateKeyName.orEmpty(), certificateDisplayName(context, chain),
+        ))
     }
-    OutlinedButton({ certificatePicker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
-        Text(if (selection?.certificate == null) "选择证书文件（PEM / CRT）" else "证书文件已选择")
+    val mimeTypes = arrayOf(
+        "application/x-x509-ca-cert", "application/x-pem-file", "application/pkcs8",
+        "application/octet-stream", "text/plain",
+    )
+    OutlinedButton({ certificatePicker.launch(mimeTypes) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
+        Text(selection?.certificateName?.takeIf { it.isNotBlank() } ?: certificateLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    OutlinedButton({ keyPicker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
-        Text(if (selection?.privateKey == null) "选择私钥文件（PEM / KEY）" else "私钥文件已选择")
+    OutlinedButton({ keyPicker.launch(mimeTypes) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
+        Text(selection?.privateKeyName?.takeIf { it.isNotBlank() } ?: "选择私钥文件（PEM / KEY）", maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    OutlinedButton({ chainPicker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
-        Text(if (selection?.chain == null) "选择证书链（可选）" else "证书链已选择")
+    OutlinedButton({ chainPicker.launch(mimeTypes) }, Modifier.fillMaxWidth(), shape = LabPopupShapes.Field, enabled = enabled) {
+        Text(selection?.chainName?.takeIf { it.isNotBlank() } ?: "选择证书链（可选）", maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

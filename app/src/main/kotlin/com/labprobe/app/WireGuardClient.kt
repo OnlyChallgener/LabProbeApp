@@ -15,6 +15,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1165,6 +1167,67 @@ internal fun findRouterLanIpv4(vararg roots: JSONObject?): String {
     return roots.asSequence().flatMap { candidates(it).asSequence() }.map(::valid).firstOrNull { it.isNotBlank() }.orEmpty()
 }
 
+internal data class WireGuardManagedStartPreparation(
+    val profile: WireGuardProfile,
+    val serverState: WireGuardServerState?,
+    val usedCachedConfiguration: Boolean,
+)
+
+/** Hub and endpoint refreshes are optional once the phone has a complete tunnel. */
+internal suspend fun prepareWireGuardManagedProfileForStart(
+    original: WireGuardProfile,
+    loadServerState: suspend () -> WireGuardServerState,
+    refreshEndpoint: suspend (WireGuardProfile) -> WireGuardProfile,
+    patchEndpoint: suspend (WireGuardProfile) -> Unit,
+    timeoutMillis: Long = 6_000L,
+): WireGuardManagedStartPreparation {
+    var latest = original
+    var serverState: WireGuardServerState? = null
+    var degraded = false
+    wireGuardStartBestEffort(timeoutMillis) { loadServerState() }
+        .onSuccess { state ->
+            serverState = state
+            if (state.config.serverPublicKey.isNotBlank()) {
+                latest = latest.copy(serverPublicKey = state.config.serverPublicKey)
+            }
+            latest = applyWireGuardServerConfig(latest, state.config.listenPort, state.config.mtu, latest.endpointPort)
+        }
+        .onFailure { degraded = true }
+    if (latest.endpointSource != WireGuardEndpointSource.MANUAL) {
+        wireGuardStartBestEffort(timeoutMillis) { refreshEndpoint(latest) }
+            .onSuccess { refreshed ->
+                // A start refresh may update the address, but must never silently
+                // rebind the profile to another STUN/DDNS source or WAN identity.
+                if (refreshed.id == latest.id && refreshed.endpointSource == latest.endpointSource &&
+                    refreshed.endpointBindingId == latest.endpointBindingId
+                ) {
+                    latest = refreshed
+                } else {
+                    degraded = true
+                }
+            }
+            .onFailure { degraded = true }
+    }
+    val endpointChanged = latest.endpoint != original.endpoint
+    if (endpointChanged || latest.endpointUpdateError.isNotBlank()) {
+        wireGuardStartBestEffort(timeoutMillis) { patchEndpoint(latest) }
+            .onFailure { degraded = true }
+    }
+    require(latest.isComplete) { wireGuardProfileError(latest, "available") }
+    return WireGuardManagedStartPreparation(latest, serverState, degraded)
+}
+
+private suspend fun <T> wireGuardStartBestEffort(timeoutMillis: Long, block: suspend () -> T): Result<T> =
+    try {
+        Result.success(withTimeout(timeoutMillis) { block() })
+    } catch (timeout: TimeoutCancellationException) {
+        Result.failure(timeout)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
 data class WireGuardServerConfig(
     val listenPort: Int = DEFAULT_WIREGUARD_PORT,
     val mtu: Int = DEFAULT_WIREGUARD_MTU,
@@ -1198,6 +1261,7 @@ data class WireGuardServerState(
     val interfaceRunning: Boolean? = null,
     val applyError: String = "",
     val capabilityError: String = "",
+    val latestHandshakeAt: Long? = null,
 )
 
 internal fun parseWireGuardServerState(root: JSONObject): WireGuardServerState {
@@ -1238,6 +1302,8 @@ internal fun parseWireGuardServerState(root: JSONObject): WireGuardServerState {
         interfaceRunning = matchingInterface?.takeIf { it.has("running") }?.optBoolean("running"),
         applyError = applyResult?.optNullableString("error").orEmpty(),
         capabilityError = capability?.optNullableString("error").orEmpty(),
+        latestHandshakeAt = matchingInterface?.optLong("latestHandshakeAt", 0L)?.takeIf { it > 0L }
+            ?: capability?.optLong("latestHandshakeAt", 0L)?.takeIf { it > 0L },
     )
 }
 

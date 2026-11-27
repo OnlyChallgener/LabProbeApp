@@ -54,6 +54,71 @@ class StunModelTest {
     }
 
     @Test
+    fun stunSnapshotParsesAgentAndDaemonStatusIndependently() {
+        val snapshot = parseStunSnapshot(JSONObject()
+            .put("rules", org.json.JSONArray())
+            .put("agentOnline", true)
+            .put("agentLastSeenEpoch", 123)
+            .put("stunStatusFresh", false)
+            .put("stunStatusAgeSeconds", 42)
+            .put("relayDaemonHealthy", false)
+            .put("stunStatusError", "socket missing"))
+        assertTrue(snapshot.agentOnline)
+        assertEquals(123L, snapshot.agentLastSeenEpoch)
+        assertEquals(false, snapshot.stunStatusFresh)
+        assertEquals(42L, snapshot.stunStatusAgeSeconds)
+        assertEquals(false, snapshot.relayDaemonHealthy)
+        assertEquals("socket missing", snapshot.stunStatusError)
+        assertEquals(null, parseStunSnapshot(JSONObject().put("rules", org.json.JSONArray())).stunStatusFresh)
+    }
+
+    @Test
+    fun presenceDecaysByLocalReceiveTimeInsteadOfRemainingOnlineForever() {
+        val store = AgentPresenceStore()
+        store.acceptHttp(PortMapAgentInfo(
+            online = true, router = "router", lastSeenAt = "old", portMin = 1, portMax = 65535,
+        ), nowEpoch = 100L)
+        assertTrue(store.state.value?.isOnlineAt(135L) == true)
+        assertFalse(store.state.value?.isOnlineAt(136L) == true)
+    }
+
+    @Test
+    fun stunHttpSupplementsNewerRealtimePresenceWithoutOverwritingIt() {
+        val store = AgentPresenceStore()
+        store.acceptRealtime(JSONObject().put("agentOnline", true).put("agentRevision", 9).toString())
+        val realtime = store.state.value!!
+        store.acceptHttp(PortMapAgentInfo(
+            online = false, router = "router", lastSeenAt = "stale", portMin = 1, portMax = 65535,
+            stunStatusFresh = false, relayDaemonHealthy = false,
+        ), nowEpoch = realtime.receivedAtEpoch + 1L)
+        assertEquals(true, store.state.value?.online)
+        assertEquals(9L, store.state.value?.revision)
+        assertEquals(false, store.state.value?.relayDaemonHealthy)
+    }
+
+    @Test
+    fun oldSnapshotPresenceExpiresEvenWhenHttpRefreshFails() {
+        val snapshot = StunSnapshot(agentOnline = true)
+        assertTrue(stunEffectiveAgentOnline(snapshot, null, 100L, 135L))
+        assertFalse(stunEffectiveAgentOnline(snapshot, null, 100L, 136L))
+    }
+
+    @Test
+    fun benignUntrackedMessageIsNeutralAndRealErrorsStayErrors() {
+        val benign = "沿用内容一致的现有放行规则；不接管或删除该规则"
+        assertEquals(StunMessageSeverity.INFO, stunMessageSeverity(benign))
+        assertEquals(LabV2.InkMuted, stunMessageColor(StunMessageSeverity.INFO))
+        val rule = sampleStunRule().copy(
+            firewallState = "manual_change",
+            firewallMessage = benign,
+            runtime = StunRuntime(lastError = "路由器映射更新失败"),
+        )
+        val status = stunRuleStatusMessage(rule, liveReady = false)!!
+        assertEquals("路由器映射更新失败", status.first)
+        assertEquals(StunMessageSeverity.ERROR, status.second)
+    }
+
+    @Test
     fun sharedServiceTemplatesApplySuggestedPortAndTransport() {
         val https = applyStunService(StunDraft(), stunTemplate("HTTPS"))
         val wireGuard = applyStunService(StunDraft(), stunTemplate("WireGuard"))

@@ -189,6 +189,8 @@ data class StunRule(
     val runtime: StunRuntime,
     val addresses: StunAddressLayers = StunAddressLayers(),
     val wanId: String = "",
+    val nativeMappingOwner: String = "",
+    val wanVerificationState: String = "unknown",
 ) {
     val usesRouterNativeMapping: Boolean get() = forwardMode == "router_native"
     val ready: Boolean get() = stunWanVerified(wanId, runtime.wanId, runtime.egressVerification) && enabled && actualState == "mapped" && runtime.mappingFresh && runtime.publicEndpoint.isNotBlank() && if (usesRouterNativeMapping) nativeMappingState == "ready" else firewallState == "ready"
@@ -241,8 +243,34 @@ data class StunSnapshot(
     val rulesLoaded: Boolean = false,
     val agentOnline: Boolean = false,
     val agentLastSeenAt: String = "",
+    val agentLastSeenEpoch: Long = 0L,
+    val stunStatusFresh: Boolean? = null,
+    val stunStatusAgeSeconds: Long? = null,
+    val relayDaemonHealthy: Boolean? = null,
+    val stunStatusError: String = "",
     val availableWanIds: Set<String> = emptySet(),
 )
+
+internal fun StunSnapshot.toAgentPresence(): PortMapAgentInfo = PortMapAgentInfo(
+    online = agentOnline,
+    router = "router",
+    lastSeenAt = agentLastSeenAt,
+    portMin = 1,
+    portMax = 65535,
+    lastSeenEpoch = agentLastSeenEpoch,
+    stunStatusFresh = stunStatusFresh,
+    stunStatusAgeSeconds = stunStatusAgeSeconds,
+    relayDaemonHealthy = relayDaemonHealthy,
+    stunStatusError = stunStatusError,
+)
+
+internal fun stunEffectiveAgentOnline(
+    snapshot: StunSnapshot,
+    liveAgent: PortMapAgentInfo?,
+    snapshotReceivedAtEpoch: Long,
+    nowEpoch: Long = System.currentTimeMillis() / 1_000L,
+): Boolean = (liveAgent?.isOnlineAt(nowEpoch) == true) ||
+    (snapshot.agentOnline && snapshotReceivedAtEpoch > 0L && nowEpoch - snapshotReceivedAtEpoch in 0L..35L)
 
 internal fun parseStunSnapshot(root: JSONObject): StunSnapshot {
     val array = root.optJSONArray("rules")
@@ -255,6 +283,11 @@ internal fun parseStunSnapshot(root: JSONObject): StunSnapshot {
         rulesLoaded = rulesLoaded,
         agentOnline = root.optBoolean("agentOnline", false),
         agentLastSeenAt = cleanApiText(root.optString("agentLastSeenAt")),
+        agentLastSeenEpoch = root.optLong("agentLastSeenEpoch", 0L),
+        stunStatusFresh = root.takeIf { it.has("stunStatusFresh") && !it.isNull("stunStatusFresh") }?.optBoolean("stunStatusFresh"),
+        stunStatusAgeSeconds = root.takeIf { it.has("stunStatusAgeSeconds") && !it.isNull("stunStatusAgeSeconds") }?.optLong("stunStatusAgeSeconds"),
+        relayDaemonHealthy = root.takeIf { it.has("relayDaemonHealthy") && !it.isNull("relayDaemonHealthy") }?.optBoolean("relayDaemonHealthy"),
+        stunStatusError = cleanApiText(root.optString("stunStatusError")),
         availableWanIds = root.optJSONArray("availableWanIds")?.let { ids ->
             (0 until ids.length()).map { ids.optString(it).trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
         }.orEmpty(),
@@ -269,6 +302,7 @@ private fun parseEpoch(obj: JSONObject, key: String): Long? {
 
 private fun parseStunRule(json: JSONObject): StunRule {
     val runtime = json.optJSONObject("runtime") ?: JSONObject()
+    val wanDiagnostics = json.optJSONObject("wanDiagnostics")
     val addresses = json.optJSONObject("addresses") ?: JSONObject()
     val targetAddress = addresses.optJSONObject("target") ?: JSONObject()
     val channelAddress = addresses.optJSONObject("channel") ?: JSONObject()
@@ -340,6 +374,8 @@ private fun parseStunRule(json: JSONObject): StunRule {
             publicReachabilityState = cleanApiText(publicAddress.optString("reachabilityState", "unknown")),
         ),
         wanId = cleanApiText(json.optString("wanId")),
+        nativeMappingOwner = cleanApiText(json.optString("nativeMappingOwner")),
+        wanVerificationState = cleanApiText(wanDiagnostics?.optString("state")).ifBlank { "unknown" },
     )
 }
 
@@ -363,7 +399,9 @@ class StunApi(private val prefs: AppPrefs) {
         checkIdentity()
         val response = hubApi.requestText("/api/stun")
         checkIdentity()
-        parseStunSnapshot(JSONObject(response))
+        parseStunSnapshot(JSONObject(response)).also { snapshot ->
+            AgentPresenceStoreRegistry.get(prefs).acceptHttp(snapshot.toAgentPresence())
+        }
     }
     suspend fun create(draft: StunDraft): StunRule = withContext(Dispatchers.IO) {
         checkIdentity()
@@ -495,6 +533,34 @@ internal fun stunDraftBindingChanged(previous: StunDraft, next: StunDraft): Bool
         (previous.enabled && !next.enabled)
 }
 
+internal enum class StunMessageSeverity { INFO, WARNING, ERROR }
+
+internal fun stunMessageSeverity(message: String): StunMessageSeverity = when {
+    listOf("失败", "错误", "不一致", "不可用", "无法", "不存在", "请重新", "已满", "被手动修改", "尚未验证").any(message::contains) -> StunMessageSeverity.ERROR
+    listOf("正在", "待", "暂", "未同步", "未就绪", "过期", "重试", "未确认").any(message::contains) -> StunMessageSeverity.WARNING
+    else -> StunMessageSeverity.INFO
+}
+
+internal fun stunMessageColor(severity: StunMessageSeverity): Color = when (severity) {
+    StunMessageSeverity.INFO -> LabV2.InkMuted
+    StunMessageSeverity.WARNING -> StunAmber
+    StunMessageSeverity.ERROR -> StunRed
+}
+
+internal fun stunRuleStatusMessage(rule: StunRule, liveReady: Boolean): Pair<String, StunMessageSeverity>? {
+    if (liveReady) return null
+    val messages = sequenceOf(
+        rule.syncError,
+        rule.nativeMappingMessage.takeIf { rule.enabled }.orEmpty(),
+        rule.firewallMessage.takeIf { rule.enabled }.orEmpty(),
+        rule.runtime.lastError.takeIf { rule.enabled }.orEmpty(),
+    ).filter { it.isNotBlank() }
+    val error = messages.firstOrNull { stunMessageSeverity(it) == StunMessageSeverity.ERROR }
+    val warning = messages.firstOrNull { stunMessageSeverity(it) == StunMessageSeverity.WARNING }
+    val info = messages.firstOrNull { stunMessageSeverity(it) == StunMessageSeverity.INFO }
+    return (error ?: warning ?: info)?.let { it to stunMessageSeverity(it) }
+}
+
 internal fun stunRuleStateLabel(rule: StunRule, agentOnline: Boolean, deleting: Boolean = false): String = when {
     deleting -> "正在删除"
     rule.syncError.isNotBlank() -> "Agent 同步失败"
@@ -585,6 +651,7 @@ fun StunPenetrationScreen(
     val ddnsSnapshot = ddnsResource.value
     val nativeDdnsRecords = nativeDdnsResource.value.orEmpty()
     var snapshot by remember { mutableStateOf(StunSnapshot()) }
+    var snapshotReceivedAtEpoch by remember { mutableStateOf(0L) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     var editor by remember { mutableStateOf<StunDraft?>(null) }
@@ -607,6 +674,7 @@ fun StunPenetrationScreen(
     var stunFilter by remember { mutableStateOf(StunProtocolFilter.ALL) }
     val refreshMutex = remember { Mutex() }
     val activeStunOperation = operationState?.takeIf { isStunOperationTarget(it.targetId) }
+    val effectiveAgentOnline = stunEffectiveAgentOnline(snapshot, liveAgent, snapshotReceivedAtEpoch)
     LaunchedEffect(prefs.hub, prefs.token, prefs.hubDns) {
         val localBindingIds = withContext(Dispatchers.IO) {
             WireGuardProfileStore(context.applicationContext, prefs).load()
@@ -693,8 +761,10 @@ fun StunPenetrationScreen(
                         if (!silent) loading = true
                         val latest = api.list()
                         if (leaving) return@withLock true
-                        val effectiveAgent = liveAgent
-                        val effectiveAgentOnline = effectiveAgent?.online == true || latest.agentOnline
+                        snapshotReceivedAtEpoch = System.currentTimeMillis() / 1_000L
+                        val effectiveAgentOnline = stunEffectiveAgentOnline(
+                            latest, liveAgent, snapshotReceivedAtEpoch,
+                        )
                         val operationAfter = latestOperationState
                         val operationChanged = operationAfter?.completedVersion != operationVersion ||
                             (operationAfter?.running == true && operationAfter.targetId != allowRunningTargetId)
@@ -703,7 +773,7 @@ fun StunPenetrationScreen(
                             rules = if (acceptsRules) latest.rules else snapshot.rules,
                             rulesLoaded = if (acceptsRules) true else snapshot.rulesLoaded,
                             agentOnline = effectiveAgentOnline,
-                            agentLastSeenAt = effectiveAgent?.lastSeenAt?.ifBlank { latest.agentLastSeenAt } ?: latest.agentLastSeenAt,
+                            agentLastSeenAt = liveAgent?.lastSeenAt?.ifBlank { latest.agentLastSeenAt } ?: latest.agentLastSeenAt,
                             availableWanIds = latest.availableWanIds,
                         )
                         val completedStunError = operationAfter?.takeIf {
@@ -745,7 +815,10 @@ fun StunPenetrationScreen(
                         throw cancelled
                     } catch (failure: Throwable) {
                         if (!leaving) {
-                            snapshot = snapshot.copy(availableWanIds = emptySet())
+                            snapshot = snapshot.copy(
+                                availableWanIds = emptySet(),
+                                agentOnline = stunEffectiveAgentOnline(snapshot, liveAgent, snapshotReceivedAtEpoch),
+                            )
                             val operationAfter = latestOperationState
                             val unrelatedOperationChanged = operationAfter?.let {
                                 it.completedVersion != operationVersion && !isStunOperationTarget(it.targetId)
@@ -753,7 +826,7 @@ fun StunPenetrationScreen(
                             error = if (unrelatedOperationChanged) {
                                 // A WG/gateway failure is not a STUN page error.
                                 error
-                            } else if (snapshot.rules.isNotEmpty() && (liveAgent?.online == true || snapshot.agentOnline)) {
+                            } else if (snapshot.rules.isNotEmpty() && stunEffectiveAgentOnline(snapshot, liveAgent, snapshotReceivedAtEpoch)) {
                                 "Agent 在线，状态暂未同步；已保留全部穿透设置"
                             } else {
                                 uiMessageZh(failure.message).ifBlank { "无法读取 STUN 穿透状态" }
@@ -800,7 +873,7 @@ fun StunPenetrationScreen(
     }
     LaunchedEffect(liveAgent?.lastSeenAt, snapshot.agentOnline) {
         while (!leaving) {
-            delay(if (liveAgent?.online == true || snapshot.agentOnline) 15_000L else 30_000L)
+            delay(if (stunEffectiveAgentOnline(snapshot, liveAgent, snapshotReceivedAtEpoch)) 15_000L else 30_000L)
             if (!leaving) refresh(true)
         }
     }
@@ -830,7 +903,7 @@ fun StunPenetrationScreen(
         sectionGap = LabV2.SectionGap,
     ) {
         StunIntro(
-            agentOnline = snapshot.agentOnline,
+            agentOnline = effectiveAgentOnline,
             agentLastSeenAt = snapshot.agentLastSeenAt,
             loading = loading,
             onRefresh = { scope.launch { refresh() } },
@@ -872,11 +945,12 @@ fun StunPenetrationScreen(
             }
         }
         if (error.isNotBlank()) {
-            val informationalError = error.startsWith("Agent 在线") || error.contains("已保留")
+            val severity = stunMessageSeverity(error)
+            val severityColor = stunMessageColor(severity)
             Surface(
                 shape = LabV2.CompactCardShape,
-                color = if (informationalError) StunAmber.copy(alpha = .08f) else StunRed.copy(alpha = .08f),
-                border = BorderStroke(1.dp, (if (informationalError) StunAmber else StunRed).copy(alpha = .18f)),
+                color = if (severity == StunMessageSeverity.INFO) LabCoreSurface.Inner else severityColor.copy(alpha = .08f),
+                border = BorderStroke(1.dp, if (severity == StunMessageSeverity.INFO) LabV2.Border else severityColor.copy(alpha = .18f)),
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
@@ -884,7 +958,7 @@ fun StunPenetrationScreen(
                 ) {
                     Text(
                         error,
-                        color = if (informationalError) StunAmber else StunRed,
+                        color = severityColor,
                         fontSize = LabTypography.Supporting.fontSize,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
@@ -906,7 +980,7 @@ fun StunPenetrationScreen(
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text("关闭", style = LabTypography.CompactButton, color = if (informationalError) StunAmber else StunRed)
+                        Text("关闭", style = LabTypography.CompactButton, color = severityColor)
                     }
                 }
             }
@@ -941,7 +1015,7 @@ fun StunPenetrationScreen(
                 StunRuleCard(
                     rule = rule,
                     showWan = wanResource.value?.multiWanOnline == true,
-                    agentOnline = snapshot.agentOnline,
+                    agentOnline = effectiveAgentOnline,
                     wireGuardManaged = isWireGuardManagedStunRule(
                         rule.id,
                         wireGuardManagedRuleIds,
@@ -1392,7 +1466,7 @@ fun StunPenetrationScreen(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     stunRuleTitle(rule),
-                    style = LabTypography.CardTitle,
+                    style = LabTypography.CardTitle.copy(fontSize = 16.sp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1497,22 +1571,15 @@ fun StunPenetrationScreen(
             }
         }
 
-        sequenceOf(
-            rule.syncError,
-            rule.nativeMappingMessage.takeIf { rule.enabled }.orEmpty(),
-            rule.firewallMessage.takeIf { rule.enabled }.orEmpty(),
-            rule.runtime.lastError.takeIf { rule.enabled }.orEmpty(),
-        )
-            .firstOrNull { it.isNotBlank() && !liveReady }
-            ?.let {
-                Text(
-                    uiMessageZh(it),
-                    color = StunRed,
-                    fontSize = LabTypography.Caption.fontSize,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        stunRuleStatusMessage(rule, liveReady)?.let { (message, severity) ->
+            Text(
+                uiMessageZh(message),
+                color = stunMessageColor(severity),
+                fontSize = LabTypography.Caption.fontSize,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1558,10 +1625,9 @@ fun StunPenetrationScreen(
         Text(
             endpoint.ifBlank { "公网地址获取中" },
             color = if (endpoint.isBlank()) LabV2.InkMuted else StunGreen,
-            fontSize = 17.sp,
+            fontSize = 16.sp,
             lineHeight = 22.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 3,
+            fontWeight = FontWeight.Medium,
             softWrap = true,
             overflow = TextOverflow.Clip,
         )

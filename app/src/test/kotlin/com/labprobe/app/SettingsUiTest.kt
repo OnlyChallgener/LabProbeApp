@@ -96,6 +96,23 @@ class SettingsUiTest {
         assertEquals(expected, bounds.height, 1f)
     }
 
+    @Test fun settingsCardRouterArtworkUsesSquareCenteredContainer() {
+        compose.setContent {
+            MaterialTheme {
+                SettingsRoundedIconContainer(
+                    background = androidx.compose.ui.graphics.Color.Blue,
+                    modifier = Modifier.testTag("settings-router-icon"),
+                ) {
+                    RouterModelArtwork(model = "BE72", name = "BE72", routerId = "be72")
+                }
+            }
+        }
+        val bounds = compose.onNodeWithTag("settings-router-icon").fetchSemanticsNode().boundsInRoot
+        val expected = with(compose.density) { 38.dp.toPx() }
+        assertEquals(expected, bounds.width, 1f)
+        assertEquals(expected, bounds.height, 1f)
+    }
+
     @Test fun upnpRouterAssetHasTransparentCorners() {
         val bitmap = BitmapFactory.decodeResource(
             org.robolectric.RuntimeEnvironment.getApplication().resources,
@@ -122,7 +139,10 @@ class SettingsUiTest {
         compose.onNodeWithText("HTTPS 与证书").assertIsDisplayed()
         compose.onNodeWithText("启用 HTTPS").assertIsDisplayed()
         compose.onNodeWithText("SSL 证书").assertIsDisplayed()
-        compose.onNodeWithText("选择证书文件（PEM / CRT）").assertIsDisplayed()
+        compose.onNodeWithText("选择证书文件（PEM / CRT）").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("导入或更新证书").assertIsNotEnabled()
+        compose.onNodeWithText("NAS导入").performClick()
+        compose.onNodeWithText("导入本地证书").assertIsNotEnabled()
         compose.onNodeWithText("删除证书").assertDoesNotExist()
     }
 
@@ -229,7 +249,7 @@ class SettingsUiTest {
             syncState = "failed", error = "云端项目尚未匹配",
         )
         assertEquals("同步失败", officialRouterStatusZh(row))
-        assertEquals("部分授权", officialRouterStatusZh(row.copy(syncState = "checking")))
+        assertEquals("待确认", officialRouterStatusZh(row.copy(syncState = "checking")))
         assertEquals("已匹配", officialRouterStatusZh(row.copy(matched = true, syncState = "synced")))
     }
 

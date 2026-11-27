@@ -419,6 +419,20 @@ class ChildInternetRepositoryTest {
     }
 
     @Test
+    fun unavailableUsageReportCannotOverwriteACachedDay() {
+        val unavailable = parseChildGuardUsageReport(JSONObject()
+            .put("source", "empty")
+            .put("coverage", JSONObject().put("status", "unavailable").put("hasRecords", false)))
+        assertTrue(unavailable.isUsageUnavailable())
+
+        val quiet = parseChildGuardUsageReport(JSONObject()
+            .put("source", "empty")
+            .put("lastSampleAt", 1791154795L)
+            .put("coverage", JSONObject().put("status", "no_record").put("hasRecords", false)))
+        assertFalse(quiet.isUsageUnavailable())
+    }
+
+    @Test
     fun malformedUsageRowsAreSkippedRatherThanCrashing() {
         val root = JSONObject()
             .put("onlineMinutes", 30)

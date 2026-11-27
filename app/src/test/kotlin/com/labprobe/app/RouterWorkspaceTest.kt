@@ -179,6 +179,8 @@ class RouterWorkspaceTest {
         assertEquals("http://nas:58453/r/be50", withHubChannel("http://nas:58453", "BE50"))
         assertEquals("http://nas:58453/r/be50", withHubChannel("http://nas:58453/r/be50", "be50"))
         assertEquals("http://nas:58453", hubChannelRoot("http://nas:58453/r/be50"))
+        assertEquals("be50", hubChannelId("http://nas:58453/r/BE50"))
+        assertEquals("", hubChannelId("http://nas:58453"))
         assertEquals("http://nas:58453", withHubChannel("http://nas:58453/r/be50", ""))
         assertEquals("http://nas:58453", withHubChannel("http://nas:58453", "default"))
         assertEquals("", withHubChannel("", "be50"))

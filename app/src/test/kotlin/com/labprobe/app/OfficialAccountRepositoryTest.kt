@@ -90,6 +90,8 @@ class OfficialAccountRepositoryTest {
         assertFalse(body.has("refreshToken"))
         assertFalse(body.has("Authorization"))
         assertEquals("p72", body.getJSONArray("bindings").getJSONObject(0).getString("projectId"))
+        assertEquals(1, body.getJSONArray("bindings").getJSONObject(0).getInt("bindingVersion"))
+        assertEquals(1, body.getJSONObject("binding").getInt("bindingVersion"))
     }
 
     @Test
@@ -182,5 +184,35 @@ class OfficialAccountRepositoryTest {
         assertThrows(IllegalArgumentException::class.java) {
             officialAccountHubAddress("http://hub.example.com")
         }
+    }
+
+    @Test
+    fun unknownExpiryTriggersRefreshInsteadOfBeingTreatedAsNonExpiring() = runBlocking {
+        val prefs = AppPrefs(RuntimeEnvironment.getApplication())
+        val cloud = FakeCloud(binding)
+        val store = MemoryStorage().apply {
+            set(OfficialCloudSession("owner@example.com", "old-secret", 0L))
+        }
+        val repository = OfficialAccountRepository(prefs, request = { _, method, _ ->
+            if (method == "GET") JSONObject("""{"ok":true,"authorized":false,"state":"unauthorized","routers":[{"routerId":"default","serialNumber":"SN72"}]}""")
+            else JSONObject("""{"ok":true,"authorized":true,"state":"authorized","routers":[]}""")
+        }, cloud = cloud, store = store)
+
+        repository.status(verify = true)
+
+        assertEquals(1, cloud.refreshes)
+        assertTrue((store.get()?.expireTime ?: 0L) > System.currentTimeMillis())
+    }
+
+    @Test
+    fun failedLoginRetainsPasswordAndShowsExplicitRetry() {
+        val submitted = "secret-password"
+
+        assertEquals(submitted, officialPasswordAfterLogin(success = false, submittedPassword = submitted))
+        assertEquals("", officialPasswordAfterLogin(success = true, submittedPassword = submitted))
+        assertTrue(canSubmitOfficialLogin("owner@example.com", submitted, busy = false))
+        assertFalse(canSubmitOfficialLogin("owner@example.com", submitted, busy = true))
+        assertFalse(canSubmitOfficialLogin("owner@example.com", "", busy = false))
+        assertTrue(officialLoginFailureMessage("官方账号或密码错误").contains("密码已保留，请重试"))
     }
 }

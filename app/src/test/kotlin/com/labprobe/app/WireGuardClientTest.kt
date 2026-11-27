@@ -699,6 +699,21 @@ class WireGuardClientTest {
     }
 
     @Test
+    fun serverStateParsesLatestHandshakeFromMatchingInterface() {
+        val root = JSONObject()
+            .put("server", JSONObject().put("interfaceName", "labwg0"))
+            .put("agentStatus", JSONObject()
+                .put("capability", JSONObject()
+                    .put("latestHandshakeAt", 100)
+                    .put("interfaces", JSONArray()
+                        .put(JSONObject().put("name", "other-wg").put("latestHandshakeAt", 200))
+                        .put(JSONObject().put("name", "labwg0").put("latestHandshakeAt", 300)))))
+        assertEquals(300L, parseWireGuardServerState(root).latestHandshakeAt)
+        root.getJSONObject("agentStatus").getJSONObject("capability").put("interfaces", JSONArray())
+        assertEquals(100L, parseWireGuardServerState(root).latestHandshakeAt)
+    }
+
+    @Test
     fun enabledServerDoesNotStartWhenAgentRevisionOrInterfaceIsNotReady() {
         val root = JSONObject()
             .put("revision", 9)

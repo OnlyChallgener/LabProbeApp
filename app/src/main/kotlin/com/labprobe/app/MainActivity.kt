@@ -613,10 +613,10 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
             }
         }
     var routerHubId: String
-        get() = if (workspaceId.startsWith("local_")) sp.getString("router_hub_id_v1", "").orEmpty()
+        get() = if (workspaceId.startsWith("local_") || usesLegacyDefault()) sp.getString("router_hub_id_v1", "").orEmpty()
             else workspaceId
         set(v) {
-            if (workspaceId.startsWith("local_")) sp.edit().putString("router_hub_id_v1", v.trim()).apply()
+            if (workspaceId.startsWith("local_") || usesLegacyDefault()) sp.edit().putString("router_hub_id_v1", v.trim()).apply()
         }
     /**
      * 这个工作区在 Hub 那一侧的真实标识（列表行的 serverRouterId）。
@@ -632,6 +632,8 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
             if (workspaceId.startsWith("local_"))
                 return withHubChannel(sp.getString("hub", "").orEmpty(), routerHubId)
             if (usesLegacyDefault()) {
+                val explicitRoute = sp.getString("router_hub_id_v1", "").orEmpty()
+                if (explicitRoute.isNotBlank()) return withHubChannel(hubRoot, explicitRoute)
                 val legacyId = RouterWorkspaceStore.legacyServerId(appContext, hubRoot)
                 val currentId = RouterWorkspaceStore.serverDefaultId(appContext, hubRoot)
                 RouterWorkspaceStore.confirmedBasePath(appContext, hubRoot, legacyId)?.let { path ->
@@ -1035,6 +1037,7 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
     fun saveConnectionSettings(address: String, appToken: String, dns: String, routeId: String,
                                router: RouterConfigUpdate?, expectedName: String) {
         val clean = validateHubTransportAddress(normalizeHubBaseUrl(address))
+        val effectiveRouteId = routeId.trim().ifBlank { hubChannelId(address) }
         // 令牌留空表示「这把钥匙不换」。工作区身份是按 hubRoot+路由标识 派生的，把一台
         // 独立 Hub 迁到合并前端时身份必然改变，此时逼用户重打一次令牌没有安全收益：钥匙
         // 没变，变的只是它挂在哪个键下。合并前端本来就接受任意一把 owner 级 APP 钥匙。
@@ -1043,14 +1046,14 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
         val oldKey = HubConnectionRequests.key(workspaceId, hub, token)
         // 比根地址：hub 读出来带着 /r/<id>，用户填的是根地址，直接比会把"什么都没改"判成变更。
         val changed = hubChannelRoot(hub) != hubChannelRoot(clean) || token != effectiveToken ||
-            hubDns != dns.trim() || routerHubId != routeId.trim()
+            hubDns != dns.trim() || routerHubId != effectiveRouteId
         // Keep the existing workspace storage when changing an access address.
         val storage = sp
         if (effectiveToken != token) {
             if (usesLegacyDefault()) secureTokenStore.set(effectiveToken) else workspaceTokenStore().set(effectiveToken)
         }
         val edit = storage.edit().putString("hub", hubChannelRoot(clean)).putString("hub_dns", dns.trim())
-            .putString("router_hub_id_v1", routeId.trim())
+            .putString("router_hub_id_v1", effectiveRouteId)
             .putBoolean("pending_hub_identity_v1", changed || pendingHubIdentity)
             .putString("expected_hub_router_name_v1", expectedName)
         if (!usesLegacyDefault()) edit.putString("token", effectiveToken)
@@ -2153,9 +2156,18 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         if (!ownsActiveWorkspace()) return@withLock false
         if (!prefs.pendingHubIdentity) return@withLock true
         try {
+            message = "设置已保存，正在校验新连接"
+            if (hubChannelId(prefs.hub).isBlank()) {
+                val workspaces = RouterWorkspaceApi(appContext, prefs).list()
+                val cachedSerial = cachedRouterSerialNumber(prefs)
+                val target = workspaces.singleOrNull { it.serialNumber.isNotBlank() && it.serialNumber == cachedSerial }
+                    ?: workspaces.singleOrNull { it.serverRouterId.equals(prefs.hubServerRouterId, ignoreCase = true) }
+                    ?: workspaces.singleOrNull { it.isDefault }
+                    ?: workspaces.singleOrNull()
+                if (target != null) prefs.routerHubId = target.serverRouterId
+            }
             val hub = prefs.hub
             val token = prefs.token
-            message = "设置已保存，正在校验新连接"
             val config = HubApi(prefs).getRouterConfig()
             if (!ownsActiveWorkspace() || prefs.hub != hub || prefs.token != token) return@withLock false
             check(config.name.isNotBlank() &&
@@ -2356,6 +2368,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         realtimeFreshnessJob = null
         mqttConnected = false
         realtimeDataFresh = false
+        mqttState = HubRealtimeState.Disabled
     }
 
     fun setForeground(active: Boolean) {
@@ -13107,6 +13120,9 @@ class HubApi(private val prefs: AppPrefs, hubOverride: String? = null, tokenOver
 
     suspend fun getStatus(): JSONObject = withContext(Dispatchers.IO) { requestJsonShort("/api/status") }
     suspend fun getHttpsStatus(): JSONObject = withContext(Dispatchers.IO) { requestJsonShort("/api/https/status") }
+    suspend fun listHttpsImportFiles(): JSONObject = withContext(Dispatchers.IO) {
+        requestHttpsManaged("/api/https/import/list", "GET", null)
+    }
     suspend fun saveHttpsConfig(body: JSONObject): JSONObject = withContext(Dispatchers.IO) { requestHttpsManaged("/api/https/config", "POST", body) }
     suspend fun setHttpsEnabled(enabled: Boolean): JSONObject = withContext(Dispatchers.IO) {
         requestHttpsManaged("/api/https/enable", "POST", JSONObject().put("enabled", enabled))
@@ -13249,7 +13265,10 @@ class HubApi(private val prefs: AppPrefs, hubOverride: String? = null, tokenOver
         management: Boolean = false,
         adminToken: String = "",
     ): Request {
-        if (prefs.pendingHubIdentity && !(path == "/api/router/config" && method.equals("GET", true)))
+        val pendingReadAllowed = method.equals("GET", true) && path in setOf(
+            "/api/router/config", "/api/routers", "/api/official-account", "/api/https/status", "/api/https/import/list",
+        )
+        if (prefs.pendingHubIdentity && !pendingReadAllowed)
             throw java.io.IOException("设置已保存，等待确认目标路由器身份")
         if (targetHub.isBlank()) throw RuntimeException("Hub 地址为空，请先输入")
         val requestBuilder = Request.Builder()

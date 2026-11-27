@@ -10,8 +10,21 @@ internal class AgentPresenceStore {
     private val _state = MutableStateFlow<PortMapAgentInfo?>(null)
     val state: StateFlow<PortMapAgentInfo?> = _state.asStateFlow()
 
-    fun acceptHttp(value: PortMapAgentInfo) {
-        accept(value)
+    fun acceptHttp(value: PortMapAgentInfo, nowEpoch: Long = System.currentTimeMillis() / 1_000L) {
+        val stamped = value.copy(receivedAtEpoch = nowEpoch)
+        val previous = _state.value
+        if (previous != null && !isNewer(previous, stamped)) {
+            // STUN HTTP supplements daemon diagnostics but must not overwrite
+            // newer realtime Agent presence.
+            _state.value = previous.copy(
+                stunStatusFresh = stamped.stunStatusFresh ?: previous.stunStatusFresh,
+                stunStatusAgeSeconds = stamped.stunStatusAgeSeconds ?: previous.stunStatusAgeSeconds,
+                relayDaemonHealthy = stamped.relayDaemonHealthy ?: previous.relayDaemonHealthy,
+                stunStatusError = stamped.stunStatusError,
+            )
+            return
+        }
+        accept(stamped)
     }
 
     private fun accept(next: PortMapAgentInfo) {
@@ -45,6 +58,11 @@ internal class AgentPresenceStore {
             ageSeconds = root.optLong("agentAgeSeconds", previous?.ageSeconds ?: 0L),
             lastSeenEpoch = root.optLong("agentLastSeenEpoch", previous?.lastSeenEpoch ?: 0L),
             revision = root.optLong("agentRevision", previous?.revision ?: 0L),
+            receivedAtEpoch = System.currentTimeMillis() / 1_000L,
+            stunStatusFresh = previous?.stunStatusFresh,
+            stunStatusAgeSeconds = previous?.stunStatusAgeSeconds,
+            relayDaemonHealthy = previous?.relayDaemonHealthy,
+            stunStatusError = previous?.stunStatusError.orEmpty(),
         )
         accept(next)
     }
@@ -55,7 +73,11 @@ internal class AgentPresenceStore {
         protocolVersion = next.protocolVersion.ifBlank { previous?.protocolVersion.orEmpty() },
         hubVersion = next.hubVersion.ifBlank { previous?.hubVersion.orEmpty() },
         agentVersion = next.agentVersion.ifBlank { previous?.agentVersion.orEmpty() },
-        capabilities = next.capabilities.ifBlank { previous?.capabilities.orEmpty() }
+        capabilities = next.capabilities.ifBlank { previous?.capabilities.orEmpty() },
+        receivedAtEpoch = next.receivedAtEpoch.takeIf { it > 0L } ?: previous?.receivedAtEpoch ?: 0L,
+        stunStatusFresh = next.stunStatusFresh ?: previous?.stunStatusFresh,
+        stunStatusAgeSeconds = next.stunStatusAgeSeconds ?: previous?.stunStatusAgeSeconds,
+        relayDaemonHealthy = next.relayDaemonHealthy ?: previous?.relayDaemonHealthy,
     )
 }
 

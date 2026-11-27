@@ -1,6 +1,7 @@
 package com.labprobe.app
 
 import org.json.JSONObject
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -103,6 +104,48 @@ class HubHttpsCertificateTest {
         assertNotEquals(firstId, hubHttpsCertificateRecordId(second, status.domain, status.port))
         assertEquals("hub_https", hubHttpsCertificateExpiryItem(first, status)?.owner)
         assertEquals("CN=CA", hubHttpsCertificateExpiryItem(first, status)?.organization)
+    }
+
+    @Test
+    fun parsesAuthorizedHttpsImportDirectoryFiles() {
+        val root = JSONObject("""{"ok":true,"root":"/data/https/import","files":[{"path":"fullchain.pem","name":"fullchain.pem","size":123,"modifiedAt":456}]}""")
+        val files = parseHttpsImportFiles(root)
+        assertEquals(1, files.size)
+        assertEquals("fullchain.pem", files.single().path)
+        assertEquals(123L, files.single().size)
+    }
+
+    @Test
+    fun manualPrivateKeyImportIsGatedByHttpsAndCompletePemSelection() {
+        val selected = CertificateFileSelection(
+            certificate = android.net.Uri.parse("content://cert/fullchain.pem"),
+            privateKey = android.net.Uri.parse("content://key/privkey.pem"),
+            chain = null,
+        )
+
+        assertTrue(canImportHttpsCertificate(true, "hub.example.com", selected, busy = false))
+        assertFalse(canImportHttpsCertificate(false, "hub.example.com", selected, busy = false))
+        assertFalse(canImportHttpsCertificate(true, "", selected, busy = false))
+        assertFalse(canImportHttpsCertificate(true, "hub.example.com", selected, busy = true))
+        assertFalse(canImportHttpsCertificate(true, "hub.example.com", selected.copy(privateKey = null), busy = false))
+        assertTrue(canImportHttpsLocalCertificate("hub.example.com", "fullchain.pem", "privkey.pem", busy = false))
+    }
+
+    @Test
+    fun httpsStatusErrorsDistinguishUnsupportedAuthPermissionAndNetworkFailures() {
+        assertTrue(httpsStatusErrorMessage(HubHttpException(404, "missing")).contains("不支持"))
+        assertTrue(httpsStatusErrorMessage(HubHttpException(401, "unauthorized")).contains("APP Token"))
+        assertTrue(httpsStatusErrorMessage(HubHttpException(403, "forbidden")).contains("管理员令牌"))
+        assertTrue(httpsStatusErrorMessage(HubHttpException(503, "unavailable")).contains("暂不可用"))
+        assertTrue(httpsStatusErrorMessage(IOException("failed to connect")).contains("无法连接 Hub"))
+    }
+
+    @Test
+    fun parsesLocalCertificateRootWithoutPrivateKeyMaterial() {
+        val status = parseHttpsStatus(JSONObject("""{"localCertRoot":"/data/https/import","enabled":false}"""))
+
+        assertEquals("/data/https/import", status.localCertRoot)
+        assertNull(status.certificate)
     }
 
     @Test

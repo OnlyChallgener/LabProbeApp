@@ -2,8 +2,11 @@ package com.labprobe.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 
 class WireGuardUiPolicyTest {
     private fun rule(
@@ -101,6 +104,101 @@ class WireGuardUiPolicyTest {
         assertTrue(shouldRetryWireGuardEndpoint(profile.copy(endpointHost = "203.0.113.9"), profile.endpoint))
         assertFalse(shouldRetryWireGuardEndpoint(profile.copy(endpointHost = ""), profile.endpoint))
     }
+
+    @Test
+    fun completeCachedProfileStartsWhenHubAndEndpointPrechecksFail() = runBlocking {
+        val cached = cachedManagedProfile()
+        val result = prepareWireGuardManagedProfileForStart(
+            cached,
+            loadServerState = { error("Hub unavailable") },
+            refreshEndpoint = { error("STUN unavailable") },
+            patchEndpoint = { error("must not patch unchanged cached endpoint") },
+        )
+        assertEquals(cached, result.profile)
+        assertTrue(result.usedCachedConfiguration)
+        assertNull(result.serverState)
+    }
+
+    @Test
+    fun endpointRefreshCanStillSucceedWhenHubPrecheckFailsAndPatchFailureDoesNotBlock() = runBlocking {
+        val cached = cachedManagedProfile()
+        val refreshed = cached.copy(endpointHost = "203.0.113.10")
+        var patched: WireGuardProfile? = null
+        val result = prepareWireGuardManagedProfileForStart(
+            cached,
+            loadServerState = { error("Hub unavailable") },
+            refreshEndpoint = { refreshed },
+            patchEndpoint = { patched = it; error("patch unavailable") },
+        )
+        assertEquals(refreshed, result.profile)
+        assertEquals(refreshed, patched)
+        assertTrue(result.usedCachedConfiguration)
+    }
+
+    @Test
+    fun startRefreshTimeoutFallsBackToCompleteCachedProfile() = runBlocking {
+        val cached = cachedManagedProfile()
+        val result = prepareWireGuardManagedProfileForStart(
+            cached,
+            loadServerState = { delay(1_000L); WireGuardServerState(WireGuardServerConfig()) },
+            refreshEndpoint = { cached },
+            patchEndpoint = {},
+            timeoutMillis = 5L,
+        )
+        assertEquals(cached, result.profile)
+        assertTrue(result.usedCachedConfiguration)
+    }
+
+    @Test
+    fun incompleteCachedProfileIsNotAllowedToStartAfterFailedRefresh() = runBlocking {
+        val incomplete = cachedManagedProfile().copy(serverPublicKey = "")
+        val failure = try {
+            prepareWireGuardManagedProfileForStart(
+                incomplete,
+                loadServerState = { error("Hub unavailable") },
+                refreshEndpoint = { error("STUN unavailable") },
+                patchEndpoint = {},
+            )
+            null
+        } catch (error: IllegalArgumentException) {
+            error
+        }
+        assertTrue(failure?.message?.contains("服务端公钥") == true)
+    }
+
+    @Test
+    fun startRefreshRejectsSilentBindingOrWanSourceChange() = runBlocking {
+        val cached = cachedManagedProfile()
+        val rebound = cached.copy(endpointBindingId = "other-wan-rule", endpointHost = "203.0.113.11")
+        val result = prepareWireGuardManagedProfileForStart(
+            cached,
+            loadServerState = { WireGuardServerState(WireGuardServerConfig(serverPublicKey = "server-key")) },
+            refreshEndpoint = { rebound },
+            patchEndpoint = {},
+        )
+        assertEquals(cached.endpointBindingId, result.profile.endpointBindingId)
+        assertEquals(cached.endpointHost, result.profile.endpointHost)
+        assertTrue(result.usedCachedConfiguration)
+    }
+
+    @Test
+    fun tunnelEvidenceDistinguishesLocalAndServerHandshakes() {
+        val now = 2_000_000_000_000L
+        assertEquals(WireGuardTunnelEvidence.NONE, wireGuardTunnelEvidence(true, 0L, null, now))
+        assertEquals(WireGuardTunnelEvidence.LOCAL, wireGuardTunnelEvidence(true, now - 1_000L, null, now))
+        assertEquals(WireGuardTunnelEvidence.SERVER, wireGuardTunnelEvidence(true, 0L, now / 1_000L - 1, now))
+        assertEquals(WireGuardTunnelEvidence.BOTH, wireGuardTunnelEvidence(true, now - 1_000L, now / 1_000L - 1, now))
+        assertEquals(WireGuardTunnelEvidence.NONE, wireGuardTunnelEvidence(false, now - 1_000L, now / 1_000L - 1, now))
+        assertEquals(WireGuardTunnelEvidence.NONE, wireGuardTunnelEvidence(true, now - 181_000L, now / 1_000L - 181, now))
+    }
+
+    private fun cachedManagedProfile() = WireGuardProfile.newProfile(WireGuardEndpointSource.STUN).copy(
+        endpointHost = "203.0.113.8",
+        endpointPort = 24567,
+        endpointBindingId = "stun-wg",
+        serverPublicKey = "server-key",
+        allowedIps = listOf("0.0.0.0/0"),
+    )
 
     @Test
     fun gatewayRefreshComparesDesiredSettingsBeforeAgentState() {

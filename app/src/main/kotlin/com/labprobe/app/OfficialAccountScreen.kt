@@ -110,7 +110,6 @@ fun OfficialAccountScreen(
             loading && current == null -> Text("正在读取真实授权状态…", style = LabTypography.Supporting, color = LabV2.InkMuted)
             current == null -> OfficialAccountMessage(error.ifBlank { "暂时无法读取官方账号状态" })
             !current.supported -> OfficialAccountMessage(current.error.ifBlank { "当前 Hub 暂不支持锐捷官方账号" })
-            current.state == "checking" -> OfficialAccountMessage("正在确认官方账号与项目匹配状态…")
             current.authorized || current.state in setOf("partial", "conflict", "failed", "pending_unknown") ->
                 OfficialAccountAuthorizedContent(
                     snapshot = current,
@@ -119,6 +118,7 @@ fun OfficialAccountScreen(
                     onRefresh = { if (!busy) scope.launch { refreshMatches() } },
                     onLogout = { confirmLogout = true },
                 )
+            current.state == "checking" -> OfficialAccountMessage("正在确认官方账号与项目匹配状态…")
             else -> OfficialAccountLoginContent(
                 account = account,
                 password = password,
@@ -127,19 +127,22 @@ fun OfficialAccountScreen(
                 onAccount = { account = it },
                 onPassword = { password = it },
                 onLogin = {
-                    if (account.isBlank() || password.isBlank() || busy) return@OfficialAccountLoginContent
+                    if (!canSubmitOfficialLogin(account, password, busy)) return@OfficialAccountLoginContent
                     val submittedPassword = password
-                    password = ""
                     busy = true
                     error = ""
                     scope.launch {
+                        var failed = false
                         try {
                             snapshot = repository.login(account, submittedPassword)
                         } catch (failure: CancellationException) {
+                            failed = true
                             throw failure
                         } catch (failure: Exception) {
-                            error = uiMessageZh(failure.message.orEmpty())
+                            failed = true
+                            error = officialLoginFailureMessage(failure.message.orEmpty())
                         } finally {
+                            password = officialPasswordAfterLogin(!failed, submittedPassword)
                             busy = false
                         }
                     }
@@ -244,7 +247,7 @@ internal fun OfficialAccountLoginContent(
             }
             Button(
                 onClick = onLogin,
-                enabled = !busy && account.isNotBlank() && password.isNotBlank(),
+                enabled = canSubmitOfficialLogin(account, password, busy),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
                 shape = LabV2.ButtonShape,
                 colors = ButtonDefaults.buttonColors(containerColor = LabV2.Primary, contentColor = Color.White),
@@ -426,12 +429,23 @@ private fun officialHubStatusZh(raw: String, state: String): String = when (raw)
     else -> if (state == "authorized") "已授权" else "待检查"
 }
 
+internal fun canSubmitOfficialLogin(account: String, password: String, busy: Boolean): Boolean =
+    !busy && account.isNotBlank() && password.isNotBlank()
+
+internal fun officialPasswordAfterLogin(success: Boolean, submittedPassword: String): String =
+    if (success) "" else submittedPassword
+
+internal fun officialLoginFailureMessage(raw: String): String {
+    val message = uiMessageZh(raw).trim().ifBlank { "官方账号登录失败" }
+    return "$message；密码已保留，请重试"
+}
+
 internal fun officialRouterStatusZh(row: OfficialRouterAuthorization): String = when {
     !row.online -> "Hub 离线"
     row.syncState == "failed" -> "同步失败"
+    row.syncState == "checking" -> "待确认"
     row.matched && row.authorized -> "已匹配"
     row.authorized -> "部分授权"
-    row.syncState == "checking" -> "待确认"
     row.syncState == "serial_unknown" -> "待确认 SN"
     row.syncState == "ambiguous" -> "匹配异常"
     else -> "未匹配"
