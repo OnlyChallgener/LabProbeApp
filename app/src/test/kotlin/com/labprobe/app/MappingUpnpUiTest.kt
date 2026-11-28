@@ -114,7 +114,7 @@ class MappingUpnpUiTest {
         cache.agent = PortMapAgentInfo(true, "BE72", "", 1, 65535)
         cache.devices = devices
         if (seedNativeAndUpnp) {
-            val slow = RouterSlowDataCache.forScope(prefs.hub, prefs.token)
+            val slow = RouterSlowDataCache.forScope(prefs.hub, prefs.token, prefs.workspaceId)
             slow.portMappings = listOf(
                 NativePortMapRule(
                     ruleName = "NAS SSH", srcPort = "2222", destIp = "192.168.1.50",

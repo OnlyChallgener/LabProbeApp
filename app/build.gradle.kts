@@ -30,8 +30,8 @@ android {
         applicationId = "com.labprobe.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 358
-        versionName = "0.14.14"
+        versionCode = 360
+        versionName = "0.14.16"
 
     }
 

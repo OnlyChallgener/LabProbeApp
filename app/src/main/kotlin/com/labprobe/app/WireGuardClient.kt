@@ -2311,7 +2311,6 @@ class WireGuardHubApi(private val prefs: AppPrefs) {
                     .put("wanId", updateWan)
                     .put("endpoint", profile.endpoint)
                     .put("expectedEndpointRevision", row.optLong("endpointRevision", 0L))
-                if (wan.isNotBlank()) body.put("wanId", wan)
                 try {
                     requestText("/api/wireguard/endpoints/$id", "PATCH", body.toString())
                     return@withLock

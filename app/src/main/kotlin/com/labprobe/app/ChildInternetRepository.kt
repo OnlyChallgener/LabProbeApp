@@ -970,9 +970,6 @@ internal fun guardStatus(blocked: Boolean, plans: List<DeviceGuardPlan>): GuardS
     else -> GuardStatus.UNRESTRICTED
 }
 
-internal fun ChildGuardUsageReport.isUsageUnavailable(): Boolean =
-    source == "empty" && !stats.hasData && (stats.lastSampleAtEpoch ?: 0L) <= 0L
-
 /**
  * 上网报告写入设备状态的唯一入口：缓存回放与实时抓取都走这里，
  * 所以同一份 payload 无论来自磁盘还是网络，界面长成一个样。

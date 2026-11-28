@@ -2161,18 +2161,23 @@ class AppState(private val prefs: AppPrefs, context: Context) {
 
     internal suspend fun ensureHubIdentity(): Boolean = identityMutex.withLock {
         if (!ownsActiveWorkspace()) return@withLock false
-        if (!prefs.pendingHubIdentity) return@withLock true
+        val requestedHub = prefs.hub
+        val token = prefs.token
+        val expectedId = prefs.hubServerRouterId
+        val pendingAtStart = prefs.pendingHubIdentity
+        val recoverSavedRoot = hubChannelId(requestedHub).isBlank() && requestedHub.isNotBlank() &&
+            prefs.verifiedHubBindingDigest != workspaceDigest(requestedHub + "|" + token) &&
+            ((validRouterWorkspaceId(expectedId) && expectedId != DEFAULT_ROUTER_WORKSPACE_ID) ||
+                cachedRouterSerialNumber(prefs).isNotBlank())
+        if (!pendingAtStart && !recoverSavedRoot) return@withLock true
         try {
-            val requestedHub = prefs.hub
-            val token = prefs.token
             val dns = prefs.hubDns
-            val expectedId = prefs.hubServerRouterId
             message = "设置已保存，正在校验新连接"
             // A cached gateway default is not an explicit selection for pending verification.
             val verificationUrl = if (prefs.routerHubId.isBlank()) hubChannelRoot(requestedHub) else requestedHub
             val (hub, config) = resolvePendingHubConfig(prefs, verificationUrl, token, expectedId)
             if (!ownsActiveWorkspace() || prefs.hub != requestedHub || prefs.token != token ||
-                prefs.hubDns != dns || prefs.hubServerRouterId != expectedId || !prefs.pendingHubIdentity
+                prefs.hubDns != dns || prefs.hubServerRouterId != expectedId || prefs.pendingHubIdentity != pendingAtStart
             ) return@withLock false
             val channel = hubChannelId(hub)
             val verifiedServerId = if (channel.isNotBlank() && expectedId == DEFAULT_ROUTER_WORKSPACE_ID) "" else expectedId
@@ -2202,7 +2207,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         if (prefs.hub.isBlank() || prefs.token.isBlank()) return
         if (!ensureHubIdentity()) {
             if (identityRetryJob?.isActive != true) identityRetryJob = stateScope.launch {
-                while (ownsActiveWorkspace() && prefs.pendingHubIdentity) {
+                while (ownsActiveWorkspace() && foregroundActive) {
                     delay(3_000)
                     if (foregroundActive && ensureHubIdentity()) {
                         startRealtime()
@@ -4538,8 +4543,8 @@ internal fun formatBytesShort(bytes: Long): String = when {
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec <= 0L -> "0 KB/s"
-    bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / 1024.0 / 1024.0)
-    else -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
+    bytesPerSec >= 1_000_000L -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / 1_000_000.0)
+    else -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1_000.0)
 }
 
 private fun updatePackageLine(info: GitHubUpdateInfo): String {

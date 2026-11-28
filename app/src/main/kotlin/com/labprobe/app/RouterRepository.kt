@@ -400,24 +400,24 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
 
     suspend fun refreshWans(force: Boolean = false) = wanRefreshMutex.withLock {
         val key = "wans"
-        val fingerprint = capabilitiesFingerprint
+        val fingerprint = prefs.routerCapabilitiesFingerprint()
         val old: RouterResource<WanInventory> = if (cache.wansFor == fingerprint) _wans.value else RouterResource()
         val seq = sequence(key).incrementAndGet()
         _wans.value = old.copy(refreshing = true, error = "", generation = seq)
         val requestKey = if (force) "$key:force" else key
         try {
             val latest = coalesced(requestKey) { api.wans(force) }
-            if (sequence(key).get() != seq || capabilitiesFingerprint != fingerprint) return@withLock
+            if (sequence(key).get() != seq || prefs.routerCapabilitiesFingerprint() != fingerprint) return@withLock
             val now = System.currentTimeMillis()
             cache.wans = latest
             cache.wansAt = now
             cache.wansFor = fingerprint
             _wans.value = RouterResource(latest, now, generation = seq)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            if (sequence(key).get() == seq && capabilitiesFingerprint == fingerprint) _wans.value = old
+            if (sequence(key).get() == seq && prefs.routerCapabilitiesFingerprint() == fingerprint) _wans.value = old
             throw cancelled
         } catch (failure: Exception) {
-            if (sequence(key).get() == seq && capabilitiesFingerprint == fingerprint) {
+            if (sequence(key).get() == seq && prefs.routerCapabilitiesFingerprint() == fingerprint) {
                 _wans.value = old.copy(
                     refreshing = false,
                     stale = old.value != null,

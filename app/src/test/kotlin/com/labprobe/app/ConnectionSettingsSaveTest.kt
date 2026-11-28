@@ -219,6 +219,24 @@ class ConnectionSettingsSaveTest {
         assertEquals(listOf("GET /api/router/config", "GET /api/routers"), requests.toList())
     }
 
+    @Test fun savedGatewayRootRecoversTheKnownRouterWithoutResaving() = withPendingHub(
+        reply = { path ->
+            when (path) {
+                "/api/router/config" -> 400 to """{"ok":false,"error":"multi_router_path_required"}"""
+                "/api/routers" -> 200 to registry
+                "/r/be72/api/router/config" -> 200 to """{"ok":true,"name":"BE72","routerId":"be72"}"""
+                else -> 404 to "{}"
+            }
+        },
+    ) { prefs, state, requests ->
+        prefs.cacheRouterDashboard = """{"details":{"identity":{"serialNumber":"DEMO-72"}}}"""
+        prefs.pendingHubIdentity = false
+        assertTrue(runBlocking { state.ensureHubIdentity() })
+        assertEquals("be72", prefs.routerHubId)
+        assertTrue(runBlocking { state.ensureHubIdentity() })
+        assertEquals(listOf("GET /api/router/config", "GET /api/routers", "GET /r/be72/api/router/config"), requests.toList())
+    }
+
     @Test fun pendingRejectsAWorkerThatReportsTheWrongRouterId() = withPendingHub(
         route = "/r/be72",
         reply = { 200 to """{"ok":true,"name":"BE72","routerId":"be50"}""" },
