@@ -81,8 +81,9 @@ private val SpeedAccent = Color(0xFF20B8B8)
 fun NetworkSpeedTestScreen(prefs: AppPrefs, onBack: () -> Unit) {
     // 手机测速只靠本机网络，进门默认就是它；路由器测速要 Hub 在线才用得上。
     val context = LocalContext.current
-    val capabilityKey = "native_speedtest:" + prefs.hub.trimEnd('/') + ":" +
-        prefs.hubServerRouterId + ":" + prefs.routerHubId
+    val capabilityKey = "native_speedtest_v2:" + prefs.hub.trimEnd('/') + ":" +
+        prefs.workspaceId + ":" + prefs.hubServerRouterId + ":" + prefs.routerHubId + ":" +
+        cachedRouterSerialNumber(prefs)
     val cache = remember(context, prefs.hub, prefs.workspaceId) {
         routerScopedPreferences(context, "speedtest_capability")
     }

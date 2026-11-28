@@ -372,7 +372,7 @@ class SpeedTestApi(private val prefs: AppPrefs) {
     }
 
     suspend fun nativeCapability(): Boolean? = withContext(Dispatchers.IO) {
-        val data = execute("/api/router/speedtest/capability")
+        val data = execute("/api/router/speedtest/capability?capabilityOnly=1")
         when (data.opt("supported")) {
             true -> if (data.optString("engine") == "firmware") true else null
             false -> if (data.optString("reason") == "firmware_module_unsupported") false else null
