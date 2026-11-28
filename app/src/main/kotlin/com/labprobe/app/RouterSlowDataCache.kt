@@ -14,8 +14,6 @@ internal class RouterSlowDataCache private constructor() {
 
     var hubStatus: RouterHubStatus? = null
     var hubStatusAt: Long = 0L
-    var capabilities: RouterCapabilities? = null
-    var capabilitiesAt: Long = 0L
 
     var wans: WanInventory? = null
     var wansAt: Long = 0L
@@ -44,7 +42,9 @@ internal class RouterSlowDataCache private constructor() {
     companion object {
         private val scopes = java.util.concurrent.ConcurrentHashMap<String, RouterSlowDataCache>()
 
-        fun forScope(hub: String, token: String): RouterSlowDataCache =
-            scopes.computeIfAbsent(workspaceDigest(hub.trim().trimEnd('/') + "|" + token)) { RouterSlowDataCache() }
+        fun forScope(hub: String, token: String, workspaceId: String): RouterSlowDataCache =
+            scopes.computeIfAbsent(workspaceDigest(listOf(hub.trim().trimEnd('/'), token, workspaceId).joinToString("|"))) {
+                RouterSlowDataCache()
+            }
     }
 }

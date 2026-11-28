@@ -63,7 +63,7 @@ data class RouterResource<T>(
 internal fun isCurrentLabProbeDdnsGeneration(expected: Long, current: Long): Boolean = expected == current
 
 class RouterRepository internal constructor(private val prefs: AppPrefs) {
-    private val cache = RouterSlowDataCache.forScope(prefs.hub, prefs.token)
+    private val cache = RouterSlowDataCache.forScope(prefs.hub, prefs.token, prefs.workspaceId)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val commandScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val api = RouterControlApi(prefs)
@@ -85,8 +85,11 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
     )
     val status: StateFlow<RouterResource<RouterHubStatus>> = _status.asStateFlow()
 
+    private val capabilityLock = Any()
+    private val capabilityConnection = prefs.routerCapabilitiesFingerprint()
+    private var lastCapabilitiesAt = 0L
     private val _capabilities = MutableStateFlow(
-        RouterResource(value = cache.capabilities, updatedAt = cache.capabilitiesAt)
+        RouterResource(value = prefs.loadRouterCapabilities(capabilityConnection))
     )
     val capabilities: StateFlow<RouterResource<RouterCapabilities>> = _capabilities.asStateFlow()
 
@@ -108,8 +111,7 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
 
     /** Firmware DDNS protocol in use on the current device ("ddns_view" for new firmware). */
     private val _ddnsProtocol = MutableStateFlow(
-        // The shared slow-data cache is keyed by Hub+token only, so a snapshot
-        // recorded for another router in the same Hub must not leak in here.
+        // A changed binding within this workspace also invalidates the protocol.
         cache.ddnsProtocol.takeIf { cache.ddnsProtocolFor == prefs.routerCapabilitiesFingerprint() }.orEmpty()
     )
     val ddnsProtocol: StateFlow<String> = _ddnsProtocol.asStateFlow()
@@ -140,6 +142,12 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
             val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
             val resource = root.optString("resource")
             val data = root.optJSONObject("data") ?: return@launch
+            if (resource == "routerCapabilities") {
+                RouterCapabilities.fromResponse(data)?.let { snapshot ->
+                    applyCapabilities(snapshot, frameAt = root.optLong("timestamp"))
+                }
+                return@launch
+            }
             val source = root.optString("source", "sync")
             val revision = root.optLong("revision", 0L)
             val frameAt = root.optLong("updatedAt", 0L).let { if (it > 0L) it * 1000L else System.currentTimeMillis() }
@@ -316,6 +324,7 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
     suspend fun refreshStatus(force: Boolean = false) {
         val key = "status"
         val seq = sequence(key).incrementAndGet()
+        val capabilityGeneration = sequence("capabilities").get()
         val old = _status.value
         if (!force && old.value != null && cache.isFresh(old.updatedAt, cache.STATUS_TTL_MS)) return
         _status.value = old.copy(refreshing = true, error = "", generation = seq)
@@ -326,6 +335,9 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
                 cache.hubStatus = latest
                 cache.hubStatusAt = now
                 _status.value = RouterResource(latest, now, generation = seq)
+                latest.capabilities?.let {
+                    applyCapabilities(it, expectedGeneration = capabilityGeneration, frameAt = latest.capabilitiesAt)
+                }
             }
             .onFailure { failure ->
                 if (sequence(key).get() != seq) return@onFailure
@@ -333,58 +345,57 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
             }
     }
 
-    /** Identity of the connected router; a change means new hardware -> re-probe once. */
-    private val capabilitiesFingerprint: String
-        get() = prefs.routerCapabilitiesFingerprint()
+    private fun applyCapabilities(
+        latest: RouterCapabilities,
+        expectedGeneration: Long? = null,
+        frameAt: Long = 0L,
+    ) = synchronized(capabilityLock) {
+        if (prefs.routerCapabilitiesFingerprint() != capabilityConnection) return@synchronized
+        val generation = sequence("capabilities")
+        if (expectedGeneration != null && generation.get() != expectedGeneration) return@synchronized
+        if (frameAt > 0L && frameAt < lastCapabilitiesAt) return@synchronized
+        if (frameAt > 0L) lastCapabilitiesAt = frameAt
 
-    /** Fingerprint the in-memory/cached capability snapshot belongs to. */
-    @Volatile private var capabilitiesFor: String = ""
+        val old = _capabilities.value
+        val previous = old.value
+        val snapshot = when {
+            previous == null -> latest
+            previous.routerSerial.isNotBlank() && latest.routerSerial.isBlank() &&
+                latest.firmwareVersion.isBlank() && latest.configured -> previous
+            latest.routerSerial.isBlank() || latest.routerSerial == previous.routerSerial -> latest.copy(
+                routerSerial = latest.routerSerial.ifBlank { previous.routerSerial },
+                firmwareVersion = latest.firmwareVersion.ifBlank { previous.firmwareVersion }
+            )
+            else -> latest
+        }
+        if (old.value == snapshot && !old.refreshing && !old.stale) return@synchronized
+        if (old.value != snapshot) prefs.saveRouterCapabilities(capabilityConnection, snapshot)
+        _capabilities.value = RouterResource(snapshot, System.currentTimeMillis(),
+            generation = generation.incrementAndGet())
+    }
 
     suspend fun refreshCapabilities(force: Boolean = false) {
         val key = "capabilities"
-        val seq = sequence(key).incrementAndGet()
-        val fingerprint = capabilitiesFingerprint
-        // After switching routers the shared slow-data cache still holds the
-        // previous device's snapshot. It must not be mistaken for this device's
-        // capabilities, and it must not block the first probe either.
-        val sameDevice = fingerprint == capabilitiesFor
-        val old = if (sameDevice) _capabilities.value else RouterResource()
-        val persisted = prefs.loadRouterCapabilities(fingerprint)
-        // Firmware modules do not change at runtime: probe once per connected
-        // device and reuse the persisted snapshot on every page entry / process
-        // restart. Never re-probe just because a TTL elapsed.
-        if (!force && persisted != null) {
-            capabilitiesFor = fingerprint
-            if (_capabilities.value.value != persisted) {
-                cache.capabilities = persisted
-                cache.capabilitiesAt = System.currentTimeMillis()
-                _capabilities.value = RouterResource(persisted, cache.capabilitiesAt, generation = seq)
+        val seq = synchronized(capabilityLock) {
+            val old = _capabilities.value
+            if (prefs.routerCapabilitiesFingerprint() != capabilityConnection || old.refreshing ||
+                (!force && old.value != null)) return
+            sequence(key).incrementAndGet().also {
+                _capabilities.value = old.copy(refreshing = true, error = "", generation = it)
             }
-            return
         }
-        if (!force && old.value != null) return
-        _capabilities.value = old.copy(refreshing = true, error = "", generation = seq)
-        runCatching { coalesced(key) { api.capabilities() } }
-            .onSuccess { latest ->
-                if (sequence(key).get() != seq) return@onSuccess
-                val now = System.currentTimeMillis()
-                capabilitiesFor = fingerprint
-                cache.capabilities = latest
-                cache.capabilitiesAt = now
-                prefs.saveRouterCapabilities(fingerprint, latest)
-                _capabilities.value = RouterResource(latest, now, generation = seq)
-            }
-            .onFailure { failure ->
-                if (sequence(key).get() != seq) return@onFailure
-                // Probe failed: fall back to any persisted snapshot for this
-                // device rather than hiding features or retrying on every page.
-                val fallback = persisted ?: old.value
-                _capabilities.value = if (fallback != null) {
-                    RouterResource(fallback, cache.capabilitiesAt, generation = seq, stale = true, error = message(failure, "功能能力暂不可用，沿用上次结果"))
-                } else {
-                    old.copy(refreshing = false, error = message(failure, "功能能力同步失败"), generation = seq)
+        try {
+            applyCapabilities(coalesced(key) { api.capabilities() }, expectedGeneration = seq)
+        } catch (failure: Exception) {
+            synchronized(capabilityLock) {
+                if (sequence(key).get() == seq && prefs.routerCapabilitiesFingerprint() == capabilityConnection) {
+                    val old = _capabilities.value
+                    _capabilities.value = old.copy(refreshing = false, stale = old.value != null,
+                        error = if (failure is CancellationException) "" else message(failure, "功能能力暂不可用"))
                 }
             }
+            if (failure is CancellationException) throw failure
+        }
     }
 
     suspend fun refreshWans(force: Boolean = false) = wanRefreshMutex.withLock {
@@ -521,7 +532,7 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
         if (normalized.isBlank()) return
         // Remember which device this protocol belongs to so the next router
         // does not inherit it and serialize its records with the wrong shape.
-        cache.ddnsProtocolFor = capabilitiesFingerprint
+        cache.ddnsProtocolFor = capabilityConnection
         if (normalized == _ddnsProtocol.value) return
         cache.ddnsProtocol = normalized
         _ddnsProtocol.value = normalized
@@ -529,7 +540,7 @@ class RouterRepository internal constructor(private val prefs: AppPrefs) {
 
     /** Old firmware answers without `nativeProtocol`; drop any inherited value. */
     private fun resetDdnsProtocol() {
-        cache.ddnsProtocolFor = capabilitiesFingerprint
+        cache.ddnsProtocolFor = capabilityConnection
         if (_ddnsProtocol.value.isBlank()) return
         cache.ddnsProtocol = ""
         _ddnsProtocol.value = ""
@@ -742,7 +753,7 @@ object RouterRepositoryRegistry {
 
     @Synchronized
     fun get(prefs: AppPrefs): RouterRepository {
-        val next = workspaceDigest(prefs.hub.trim().trimEnd('/') + "|" + prefs.token + "|" + prefs.hubDns.trim() + "|" + RouterWorkspaceStore.connectionEpoch)
+        val next = workspaceDigest(prefs.hub.trim().trimEnd('/') + "|" + prefs.token + "|" + prefs.hubDns.trim() + "|" + prefs.workspaceId + "|" + RouterWorkspaceStore.connectionEpoch)
         if (instance == null || key != next) {
             val previous = instance
             key = next

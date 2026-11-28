@@ -33,7 +33,9 @@ data class RouterHubStatus(
     val source: String = "",
     val message: String = "正在准备路由控制数据",
     val errorCode: String = "",
-    val lastSuccessAt: Long = 0L
+    val lastSuccessAt: Long = 0L,
+    val capabilities: RouterCapabilities? = null,
+    val capabilitiesAt: Long = 0L
 )
 
 private fun routerApiMessageZh(raw: String): String {
@@ -119,21 +121,9 @@ class RouterControlApi(private val prefs: AppPrefs) {
             execute(path, method, body)
         }
 
-    suspend fun capabilities(): RouterCapabilities {
-        val root = get("/api/router/capabilities")
-        val f = root.optJSONObject("features") ?: JSONObject()
-        return RouterCapabilities(
-            configured = root.optBoolean("configured"),
-            dashboard = f.optBoolean("dashboard"),
-            devices = f.optBoolean("devices"),
-            firewall = f.optBoolean("firewall"),
-            nativePortMapping = f.optBoolean("nativePortMapping"),
-            upnp = f.optBoolean("upnp"),
-            ddns = f.optBoolean("ddns"),
-            wireguard = f.optBoolean("wireguard"),
-            diagnostic = f.optBoolean("diagnostic")
-        )
-    }
+    suspend fun capabilities(): RouterCapabilities =
+        RouterCapabilities.fromResponse(get("/api/router/capabilities"))
+            ?: throw RouterStatusUnavailableException("暂未取得路由器能力")
 
     suspend fun wans(force: Boolean = false): WanInventory =
         parseWanInventory(get("/api/router/wans${if (force) "?force=1" else ""}").optJSONObject("data") ?: JSONObject())
@@ -148,7 +138,9 @@ class RouterControlApi(private val prefs: AppPrefs) {
             source = cleanApiText(root.optString("source", "")),
             message = cleanApiText(root.optString("message", "正在准备路由控制数据")),
             errorCode = cleanApiText(root.optString("errorCode", "")),
-            lastSuccessAt = root.optLong("lastSuccessAt", 0L)
+            lastSuccessAt = root.optLong("lastSuccessAt", 0L),
+            capabilities = root.optJSONObject("routerCapabilities")?.let(RouterCapabilities::fromResponse),
+            capabilitiesAt = root.optLong("routerCapabilitiesAt")
         ).also { status ->
             if (RouterWorkspaceStore.isActive(prefs.workspaceId, workspaceActivation)) {
                 RouterConnectionStore.apply(status)
@@ -289,7 +281,9 @@ data class RouterCapabilities(
     val upnp: Boolean = false,
     val ddns: Boolean = false,
     val wireguard: Boolean = false,
-    val diagnostic: Boolean = false
+    val diagnostic: Boolean = false,
+    val routerSerial: String = "",
+    val firmwareVersion: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("configured", configured)
@@ -301,24 +295,44 @@ data class RouterCapabilities(
         put("ddns", ddns)
         put("wireguard", wireguard)
         put("diagnostic", diagnostic)
+        put("routerSerial", routerSerial)
+        put("firmwareVersion", firmwareVersion)
     }
 
     companion object {
+        private val requiredFeatureFields = setOf(
+            "dashboard", "devices", "firewall", "nativePortMapping", "upnp", "ddns", "diagnostic"
+        )
+
+        fun fromResponse(root: JSONObject): RouterCapabilities? {
+            val configured = root.opt("configured") as? Boolean ?: return null
+            val features = root.optJSONObject("features") ?: return null
+            if (requiredFeatureFields.any { features.opt(it) !is Boolean }) return null
+            val firmware = root.optJSONObject("routerFirmware")
+            return decode(features, configured, firmware?.optString("serialNumber").orEmpty(),
+                firmware?.optString("version").orEmpty())
+        }
+
         fun fromJson(value: String?): RouterCapabilities? {
             if (value.isNullOrBlank()) return null
             val o = runCatching { JSONObject(value) }.getOrNull() ?: return null
-            return RouterCapabilities(
-                configured = o.optBoolean("configured"),
-                dashboard = o.optBoolean("dashboard"),
-                devices = o.optBoolean("devices"),
-                firewall = o.optBoolean("firewall"),
-                nativePortMapping = o.optBoolean("nativePortMapping"),
-                upnp = o.optBoolean("upnp"),
-                ddns = o.optBoolean("ddns"),
-                wireguard = o.optBoolean("wireguard"),
-                diagnostic = o.optBoolean("diagnostic")
-            )
+            return decode(o, o.optBoolean("configured"), o.optString("routerSerial"), o.optString("firmwareVersion"))
         }
+
+        private fun decode(features: JSONObject, configured: Boolean, serial: String, version: String) =
+            RouterCapabilities(
+                configured = configured,
+                dashboard = features.optBoolean("dashboard"),
+                devices = features.optBoolean("devices"),
+                firewall = features.optBoolean("firewall"),
+                nativePortMapping = features.optBoolean("nativePortMapping"),
+                upnp = features.optBoolean("upnp"),
+                ddns = features.optBoolean("ddns"),
+                wireguard = features.optBoolean("wireguard"),
+                diagnostic = features.optBoolean("diagnostic"),
+                routerSerial = serial.trim(),
+                firmwareVersion = version.trim()
+            )
     }
 }
 

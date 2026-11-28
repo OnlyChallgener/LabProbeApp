@@ -527,12 +527,7 @@ class AppPrefs(context: Context, val workspaceId: String = DEFAULT_ROUTER_WORKSP
             return scopedSp!!
         }
 
-    /**
-     * Firmware module capabilities are probed once per router connection and
-     * persisted here. Entering a page never re-probes; only a changed device /
-     * Hub identity invalidates the snapshot (the key is the connection digest).
-     */
-    /** Fingerprint of the connected router; a change means new hardware -> re-probe once. */
+    /** Scope the persisted capability snapshot to this router connection. */
     fun routerCapabilitiesFingerprint(): String = listOf(
         hub.trim().trimEnd('/'), token, workspaceId,
         RouterWorkspaceStore.connectionEpoch.toString()
@@ -5260,10 +5255,11 @@ fun HomeScreen(prefs: AppPrefs, state: AppState, autoRefresh: String, onAuto: (S
                         // 自助的入站路径（家庭宽带在 CGNAT 后面），所以它要在首页一步可点。
                         // WireGuard 快捷入口按固件探测能力显隐（接入时探一次并持久化）。
                         // 能力未探到时沿用工作区标志，避免刚接入瞬间闪隐。
-                        val probedCapabilities = remember(prefs.hub, prefs.token, prefs.workspaceId, RouterWorkspaceStore.connectionEpoch) {
-                            prefs.loadRouterCapabilities(prefs.routerCapabilitiesFingerprint())
+                        val repository = remember(prefs.hub, prefs.token, prefs.hubDns, prefs.workspaceId, RouterWorkspaceStore.connectionEpoch) {
+                            RouterRepositoryRegistry.get(prefs)
                         }
-                        val wireguardAvailable = probedCapabilities?.wireguard
+                        val capabilityResource by repository.capabilities.collectAsState()
+                        val wireguardAvailable = capabilityResource.value?.wireguard
                             ?: (routerWorkspace.wireguardSupported && !isWorkspaceBe50(prefs, routerWorkspace.model, routerWorkspace.name))
                         if (wireguardAvailable) {
                             HomeWireGuardQuickRow(prefs = prefs, onOpenPage = { onNavigate("tool_wireguard") })
