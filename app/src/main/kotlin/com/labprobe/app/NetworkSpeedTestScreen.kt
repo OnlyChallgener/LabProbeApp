@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,7 +80,30 @@ private val SpeedAccent = Color(0xFF20B8B8)
 @Composable
 fun NetworkSpeedTestScreen(prefs: AppPrefs, onBack: () -> Unit) {
     // 手机测速只靠本机网络，进门默认就是它；路由器测速要 Hub 在线才用得上。
-    var channel by remember { mutableStateOf(SpeedTestChannel.PHONE) }
+    val context = LocalContext.current
+    val capabilityKey = "native_speedtest:" + prefs.hub.trimEnd('/') + ":" +
+        prefs.hubServerRouterId + ":" + prefs.routerHubId
+    val cache = remember(context, prefs.hub, prefs.workspaceId) {
+        routerScopedPreferences(context, "speedtest_capability")
+    }
+    var channel by remember(prefs.hub, prefs.token, capabilityKey) { mutableStateOf(SpeedTestChannel.PHONE) }
+    var routerSupported by remember(cache, capabilityKey) {
+        mutableStateOf(cache.contains(capabilityKey) && cache.getBoolean(capabilityKey, false))
+    }
+    LaunchedEffect(cache, capabilityKey, prefs.hub, prefs.token) {
+        val supported = try {
+            SpeedTestApi(prefs).nativeCapability()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        if (supported != null) {
+            cache.edit().putBoolean(capabilityKey, supported).apply()
+            routerSupported = supported
+            if (!supported) channel = SpeedTestChannel.PHONE
+        }
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -99,7 +123,7 @@ fun NetworkSpeedTestScreen(prefs: AppPrefs, onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         SpeedTestPageHeader(onBack)
-        SpeedTestChannelSelector(channel) { channel = it }
+        if (routerSupported) SpeedTestChannelSelector(channel) { channel = it }
         when (channel) {
             SpeedTestChannel.ROUTER -> RouterSpeedTestContent(prefs)
             SpeedTestChannel.PHONE -> PhoneSpeedTestContent(prefs)

@@ -371,6 +371,15 @@ class SpeedTestApi(private val prefs: AppPrefs) {
         return root.optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun nativeCapability(): Boolean? = withContext(Dispatchers.IO) {
+        val data = execute("/api/router/speedtest/capability")
+        when (data.opt("supported")) {
+            true -> if (data.optString("engine") == "firmware") true else null
+            false -> if (data.optString("reason") == "firmware_module_unsupported") false else null
+            else -> null
+        }
+    }
+
     suspend fun ports(): List<SpeedTestPort> = withContext(Dispatchers.IO) {
         speedTestPortsFrom(execute("/api/router/speedtest/ports"))
     }
