@@ -37,11 +37,11 @@ val LAB_POPUP_HANDLE = Color(0xFF1E293B)
 
 
 @Composable
-fun LabStatusBadge(online: Boolean, modifier: Modifier = Modifier) {
+fun LabStatusBadge(online: Boolean, modifier: Modifier = Modifier, label: String? = null) {
     val color = if (online) Color(0xFF16A34A) else Color(0xFF64748B)
     Surface(modifier = modifier, shape = RoundedCornerShape(99.dp), color = color.copy(alpha = .12f)) {
         Text(
-            if (online) "在线" else "离线",
+            label ?: if (online) "在线" else "离线",
             Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             color = color,
             fontSize = 10.5.sp,

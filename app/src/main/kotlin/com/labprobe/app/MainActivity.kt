@@ -2059,17 +2059,17 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         val freshWithPreservedRates = fresh.map { item ->
             val existing = previousByMac[cleanMac(item.mac)]
             if (existing != null) {
+                val merged = mergeDeviceSnapshot(existing, item)
                 // Frequent WSS snapshots omit bulky IPv6 history. Keep metadata
                 // already read from Hub for addresses still present in this sample.
-                val previousIpv6 = existing.ipv6Candidates.associateBy { it.address.lowercase() }
-                val ipv6Candidates = item.ipv6Candidates.map { current ->
+                val previousIpv6 = merged.ipv6Candidates.associateBy { it.address.lowercase() }
+                val ipv6Candidates = merged.ipv6Candidates.map { current ->
                     if (current.source == "ipv6List") previousIpv6[current.address.lowercase()] ?: current else current
                 }
-                item.copy(
+                merged.copy(
                     realtimeUploadBytes = existing.realtimeUploadBytes,
                     realtimeDownloadBytes = existing.realtimeDownloadBytes,
                     ipv6Candidates = ipv6Candidates,
-                    devModel = item.devModel.ifBlank { existing.devModel },
                 )
             } else {
                 item
@@ -2079,8 +2079,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         val disappeared = previousOnline
             .filterNot { old -> freshByMac.containsKey(cleanMac(old.mac)) }
             .map { old ->
-                old.copy(
-                    online = false,
+                old.asOfflinePreservingUnknown().copy(
                     offlineAt = old.offlineAt.ifBlank { offlineNow() },
                     lastSeenAt = old.lastSeenAt.ifBlank { offlineNow() },
                 )
@@ -2088,13 +2087,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         val updatedWatched = devices.map { current ->
             val currentMac = cleanMac(current.mac)
             val currentFresh = freshByMac[currentMac] ?: return@map current
-            currentFresh.copy(
-                remark = current.remark.ifBlank { currentFresh.remark },
-                manualType = current.manualType.ifBlank { currentFresh.manualType },
-                devModel = currentFresh.devModel.ifBlank { current.devModel },
-                wolEnabledOverride = current.wolEnabledOverride ?: currentFresh.wolEnabledOverride,
-                followedOverride = current.followedOverride ?: currentFresh.followedOverride,
-            )
+            mergeDeviceSnapshot(current, currentFresh)
         }
 
         if (freshWithPreservedRates != onlineDevices) onlineDevices = freshWithPreservedRates
@@ -2533,7 +2526,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     val next = source.map {
                         if (cleanMac(it.mac).equals(cleanMac(fixed.mac), ignoreCase = true)) {
                             found = true
-                            fixed.withPreviousModel(it)
+                            mergeDeviceSnapshot(it, fixed)
                         } else it
                     }.toMutableList()
                     if (!found) next += fixed
@@ -2549,8 +2542,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     )
                 } else {
                     onlineDevices = updated
-                    val archived = removedOnline?.copy(
-                        online = false,
+                    val archived = removedOnline?.asOfflinePreservingUnknown()?.copy(
                         offlineAt = removedOnline.offlineAt.ifBlank { offlineNow() },
                         lastSeenAt = removedOnline.lastSeenAt.ifBlank { offlineNow() }
                     )
@@ -2730,7 +2722,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         val onlineChanged = onlineDevices != devOnlineWithIpv6
         val disappeared = onlineDevices
             .filterNot { old -> devOnlineWithIpv6.any { cleanMac(it.mac) == cleanMac(old.mac) } }
-            .map { old -> old.copy(online = false, offlineAt = old.offlineAt.ifBlank { offlineNow() }, lastSeenAt = old.lastSeenAt.ifBlank { offlineNow() }) }
+            .map { old -> old.asOfflinePreservingUnknown().copy(offlineAt = old.offlineAt.ifBlank { offlineNow() }, lastSeenAt = old.lastSeenAt.ifBlank { offlineNow() }) }
         val offlineChanged = refreshOfflineDevices(
             reconcileOfflineDevicesWithNormalizedEvents(offlineDevices + disappeared, evs, devOnlineWithIpv6),
             devOnlineWithIpv6
@@ -6255,29 +6247,40 @@ fun HealthDevicesCard(state: AppState, onClick: () -> Unit = {}) {
 
 @Composable
 fun HealthDeviceLine(d: DeviceItem) {
-    val accent = if (d.online) Color(0xFF16A34A) else Color(0xFFEF4444)
+    val presence = d.effectivePresenceState()
+    val accent = when (presence) {
+        DEVICE_PRESENCE_ONLINE -> Color(0xFF16A34A)
+        DEVICE_PRESENCE_OFFLINE -> Color(0xFFEF4444)
+        else -> Color(0xFF64748B)
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(10.dp).clip(CircleShape).background(accent))
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(deviceDisplayName(d), fontSize = LabTypography.SectionTitle.fontSize, fontWeight = FontWeight.SemiBold, color = LabV2.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val info = listOf(d.ip, d.ssid, d.band, d.rxrate).map { cleanApiText(it) }.filter { it.isNotBlank() }.joinToString(" · ")
-            Text(info.ifBlank { if (d.online) "在线信息待刷新" else "暂无历史详情" }, fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.Medium, color = LabV2.InkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val third = if (d.online) {
-                listOfNotNull(
+            Text(info.ifBlank {
+                when (presence) {
+                    DEVICE_PRESENCE_ONLINE -> "在线信息待刷新"
+                    DEVICE_PRESENCE_OFFLINE -> "暂无历史详情"
+                    else -> "连接状态待确认"
+                }
+            }, fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.Medium, color = LabV2.InkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val third = when (presence) {
+                DEVICE_PRESENCE_ONLINE -> listOfNotNull(
                     cleanApiText(d.onlineDurationText).takeIf { it.isNotBlank() }?.let { "在线 ${formatDurationText(it)}" },
                     cleanApiText(d.onlineSince).takeIf { it.isNotBlank() }?.let { "上线 $it" }
                 ).joinToString(" · ")
-            } else {
-                listOfNotNull(
+                DEVICE_PRESENCE_OFFLINE -> listOfNotNull(
                     cleanApiText(d.offlineAt).takeIf { it.isNotBlank() }?.let { "离线 $it" },
                     cleanApiText(d.rssi).takeIf { it.isNotBlank() }?.let { "最后信号 ${if (it.endsWith("dBm")) it else it + "dBm"}" }
                 ).joinToString(" · ")
+                else -> cleanApiText(d.lastSeenAt).takeIf { it.isNotBlank() }?.let { "最后观察 $it" }.orEmpty()
             }
             if (third.isNotBlank()) Text(third, fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.Medium, color = Color(0xFF94A3B8), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = .10f), tonalElevation = 0.dp) {
-            Text(if (d.online) "在线" else "离线", Modifier.padding(horizontal = 9.dp, vertical = 5.dp), color = accent, fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.SemiBold)
+        Text(d.presenceLabel(), Modifier.padding(horizontal = 9.dp, vertical = 5.dp), color = accent, fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -6823,11 +6826,13 @@ private fun TodayTrafficRankRow(rank: Int, item: TodayTrafficRankItem, share: Fl
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.width(6.dp))
-                Surface(shape = RoundedCornerShape(99.dp), color = if (device.online) Color(0xFF22C55E).copy(alpha = .11f) else Color(0xFF94A3B8).copy(alpha = .11f)) {
+                val devicePresence = device.effectivePresenceState()
+                val statusColor = if (devicePresence == DEVICE_PRESENCE_ONLINE) Color(0xFF16A34A) else Color(0xFF64748B)
+                Surface(shape = RoundedCornerShape(99.dp), color = statusColor.copy(alpha = .11f)) {
                     Text(
-                        if (device.online) "在线" else "离线",
+                        device.presenceLabel(),
                         Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        color = if (device.online) Color(0xFF16A34A) else Color(0xFF64748B),
+                        color = statusColor,
                         fontSize = LabTypography.Caption.fontSize,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -6883,14 +6888,19 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
         d.hostName, d.wolMode, d.wolEnabledOverride
     ) { inferDeviceProfile(d) }
     val wifi = remember(d.ssid, d.band, d.rssi, d.rxrate, d.connectType) { hasWifiInfo(d) }
+    val connection = remember(d.ssid, d.band, d.connectType) {
+        val type = normalizeConnectType(d.connectType)
+        when {
+            wifi && type == "wireless" && cleanApiText(d.band).isNotBlank() -> cleanApiText(d.band) + " Wi-Fi"
+            wifi -> "无线连接"
+            type == "wire" -> "有线连接"
+            else -> "接入方式未知"
+        }
+    }
     val wolManaged = remember(d.mac, state.wolDevices) { state.wolDevices.any { it.enabled && it.mac.equals(d.mac, ignoreCase = true) } }
     ExpressiveCard(
         title = deviceDisplayName(d),
-        subtitle = if (wifi) {
-            listOf(profile.label, d.mac).filter { it.isNotBlank() }.joinToString(" · ")
-        } else {
-            listOf(profile.label, "有线设备").filter { it.isNotBlank() }.joinToString(" · ")
-        },
+        subtitle = listOf(profile.label, connection, d.mac).filter { it.isNotBlank() }.joinToString(" · "),
         icon = profile.icon,
         accent = profile.accent,
         iconKey = profile.iconKey,
@@ -6907,7 +6917,7 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
                     }
                 }
                 Surface(shape = RoundedCornerShape(99.dp), color = if (d.online) Color(0xFFDCFCE7) else Color(0xFFF1F5F9)) {
-                    Text(if (d.online) "在线" else "离线", Modifier.padding(horizontal = 9.dp, vertical = 4.dp), color = if (d.online) Color(0xFF16A34A) else Color(0xFF64748B), fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.SemiBold)
+                    Text(d.presenceLabel(), Modifier.padding(horizontal = 9.dp, vertical = 4.dp), color = if (d.online) Color(0xFF16A34A) else Color(0xFF64748B), fontSize = LabTypography.Supporting.fontSize, fontWeight = FontWeight.SemiBold)
                 }
             }
         },
@@ -6925,7 +6935,7 @@ fun DeviceSmartCard(state: AppState, d: DeviceItem, onOpenDetails: () -> Unit = 
             .labCardCombinedClickable(onClick = onOpenDetails, onLongClick = onOpenDetails)
     ) {
         DeviceSmartInfo(d, wifi)
-        if (!d.online && wolManaged) {
+        if (d.isConfirmedOffline() && wolManaged) {
             Row(
                 Modifier.fillMaxWidth().height(34.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -7182,31 +7192,43 @@ fun DeviceOverrideEditDialog(device: DeviceItem, state: AppState, onDismiss: () 
 
 @Composable
 fun DeviceLine(d: DeviceItem, details: Boolean = false) {
+    val presence = d.effectivePresenceState()
+    val presenceColor = when (presence) {
+        DEVICE_PRESENCE_ONLINE -> Color(0xFF16A34A)
+        DEVICE_PRESENCE_OFFLINE -> Color(0xFFEF4444)
+        else -> Color(0xFF64748B)
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(9.dp).clip(CircleShape).background(if (d.online) Color(0xFF16A34A) else Color(0xFFEF4444)))
+        Box(Modifier.size(9.dp).clip(CircleShape).background(presenceColor))
         Spacer(Modifier.width(9.dp))
         Column(Modifier.weight(1f)) {
             Text(deviceDisplayName(d), fontWeight = FontWeight.SemiBold, fontSize = LabTypography.SectionTitle.fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val mainInfo = listOf(d.ip, d.ssid, d.band, d.rxrate).map { cleanApiText(it) }.filter { it.isNotBlank() }.joinToString(" · ")
-            val mainFallback = if (d.online) "在线信息待刷新" else "离线 · 暂无历史详情"
+            val mainFallback = when (presence) {
+                DEVICE_PRESENCE_ONLINE -> "在线信息待刷新"
+                DEVICE_PRESENCE_OFFLINE -> "离线 · 暂无历史详情"
+                else -> "连接状态待确认"
+            }
             Text(mainInfo.ifBlank { mainFallback }, color = LabV2.InkMuted, fontSize = LabTypography.Supporting.fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (details) {
-                val parts = if (d.online) {
-                    listOfNotNull(
+                val parts = when (presence) {
+                    DEVICE_PRESENCE_ONLINE -> listOfNotNull(
                         cleanApiText(d.onlineDurationText).takeIf { it.isNotBlank() }?.let { "在线 ${formatDurationText(it)}" },
                         cleanApiText(d.onlineSince).takeIf { it.isNotBlank() }?.let { "上线 $it" }
                     )
-                } else {
-                    listOfNotNull(
+                    DEVICE_PRESENCE_OFFLINE -> listOfNotNull(
                         cleanApiText(d.offlineAt).takeIf { it.isNotBlank() }?.let { "离线 $it" },
                         cleanApiText(d.rssi).takeIf { it.isNotBlank() }?.let { "最后信号 ${if (it.endsWith("dBm")) it else it + "dBm"}" }
                     )
+                    else -> listOfNotNull(
+                        cleanApiText(d.lastSeenAt).takeIf { it.isNotBlank() }?.let { "最后观察 $it" }
+                    )
                 }
-                val stateText = parts.joinToString(" · ").ifBlank { if (d.online) "在线" else "离线 · 暂无历史详情" }
+                val stateText = parts.joinToString(" · ").ifBlank { d.presenceLabel() }
                 Text(stateText, color = LabV2.InkFaint, fontSize = LabTypography.Supporting.fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Text(if (d.online) "在线" else "离线", color = if (d.online) Color(0xFF16A34A) else Color(0xFFEF4444), fontWeight = FontWeight.Bold, fontSize = LabTypography.Value.fontSize)
+        Text(d.presenceLabel(), color = presenceColor, fontWeight = FontWeight.Bold, fontSize = LabTypography.Value.fontSize)
     }
 }
 

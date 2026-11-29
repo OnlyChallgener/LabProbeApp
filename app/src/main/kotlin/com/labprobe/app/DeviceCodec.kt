@@ -24,6 +24,92 @@ internal fun rateBitsPerSecondToBytesPerSecond(bitsPerSecond: Long): Long {
     return safe / 8L + if (safe % 8L >= 4L) 1L else 0L
 }
 
+internal data class ParsedDevicePresence(val online: Boolean, val state: String)
+
+internal fun parseDevicePresence(o: JSONObject): ParsedDevicePresence {
+    val explicitOnline = boolOrNull(o, "online")
+    val stateKey = listOf("presenceState", "onlineState", "online_state", "state", "onlineStatus", "status")
+        .firstOrNull { o.has(it) && !o.isNull(it) && cleanApiText(o.optString(it)).isNotBlank() }
+    if (stateKey != null) {
+        val raw = o.opt(stateKey)
+        val normalized = when (raw) {
+            is Boolean -> if (raw) DEVICE_PRESENCE_ONLINE else DEVICE_PRESENCE_OFFLINE
+            else -> normalizePresenceState(cleanApiText(raw?.toString().orEmpty()))
+        }
+        if (normalized == DEVICE_PRESENCE_UNKNOWN || normalized == DEVICE_PRESENCE_ONLINE_UNCONFIRMED) {
+            return ParsedDevicePresence(online = false, state = normalized)
+        }
+        return ParsedDevicePresence(
+            online = explicitOnline ?: (normalized == DEVICE_PRESENCE_ONLINE),
+            state = if (explicitOnline == null) normalized else if (explicitOnline) DEVICE_PRESENCE_ONLINE else DEVICE_PRESENCE_OFFLINE
+        )
+    }
+    if (explicitOnline != null) {
+        return ParsedDevicePresence(
+            online = explicitOnline,
+            state = if (explicitOnline) DEVICE_PRESENCE_ONLINE else DEVICE_PRESENCE_OFFLINE
+        )
+    }
+    val onlineText = cleanApiText(o.optString("online"))
+    val normalizedOnline = normalizePresenceState(onlineText)
+    if (onlineText.isNotBlank() && normalizedOnline != DEVICE_PRESENCE_UNKNOWN) {
+        return ParsedDevicePresence(normalizedOnline == DEVICE_PRESENCE_ONLINE, normalizedOnline)
+    }
+    // Older firmware and Hub responses omit presence fields and historically
+    // treated rows in user_list as online. Keep that behavior for this path.
+    return ParsedDevicePresence(online = true, state = DEVICE_PRESENCE_ONLINE)
+}
+
+internal fun normalizeDeviceRate(raw: String): String {
+    val text = cleanApiText(raw).trim().replace(" ", "")
+    if (text.isBlank()) return ""
+    val match = Regex("([+]?\\d+(?:\\.\\d+)?)(m|mbps|mb/s)?", RegexOption.IGNORE_CASE).matchEntire(text)
+        ?: return text
+    val value = match.groupValues[1].toDoubleOrNull() ?: return text
+    if (value <= 0.0) return ""
+    val number = match.groupValues[1].toBigDecimalOrNull()?.stripTrailingZeros()?.toPlainString() ?: match.groupValues[1]
+    return number + "M"
+}
+
+internal fun normalizeDeviceRssi(raw: String): String {
+    val text = cleanApiText(raw).trim()
+    if (text.isBlank()) return ""
+    val firstValid = text.split('/')
+        .mapNotNull { part -> Regex("-?\\d+(?:\\.\\d+)?").find(part.trim())?.value?.toDoubleOrNull() }
+        .firstOrNull { it < 0.0 }
+        ?: return ""
+    return if (firstValid == firstValid.toLong().toDouble()) firstValid.toLong().toString() else firstValid.toString()
+}
+
+private fun usableWirelessText(raw: String): String = cleanApiText(raw).trim().takeUnless {
+    it.isBlank() || it == "-" || it == "--" || it.equals("unknown", ignoreCase = true) || it == "0"
+}.orEmpty()
+
+private fun hasWirelessEvidence(o: JSONObject): Boolean {
+    listOf("wireless", "isWireless", "wifi", "isWifi").forEach { key ->
+        if (boolOrNull(o, key) == true) return true
+    }
+    listOf("ssid", "lastSsid", "band", "lastBand", "ifname", "ifName", "channel").forEach { key ->
+        if (usableWirelessText(o.optString(key)).isNotBlank()) return true
+    }
+    return listOf("rssi", "lastRssi").any { normalizeDeviceRssi(o.optString(it)).isNotBlank() } ||
+        listOf("rxrate", "lastRxrate", "txrate", "rate").any { normalizeDeviceRate(o.optString(it)).isNotBlank() }
+}
+
+internal fun parseDeviceConnectType(o: JSONObject): String {
+    val explicit = listOf("connectType", "connType", "connectionType", "accessType")
+        .asSequence()
+        .map { cleanApiText(o.optString(it)) }
+        .firstOrNull { it.isNotBlank() }
+        .orEmpty()
+    val normalized = normalizeConnectType(explicit)
+    return when {
+        normalized != "unknown" -> normalized
+        hasWirelessEvidence(o) -> "wireless"
+        else -> "unknown"
+    }
+}
+
 internal fun rateBytesPerSecondToBitsPerSecond(bytesPerSecond: Long): Long {
     val safe = bytesPerSecond.coerceAtLeast(0L)
     return if (safe > Long.MAX_VALUE / 8L) Long.MAX_VALUE else safe * 8L
@@ -130,6 +216,14 @@ private fun parseDevice(o: JSONObject?): DeviceItem? {
 
     val mac = cleanMac(f("mac"))
     val name = f("name").ifBlank { f("devRecommend") }.ifBlank { f("hostName") }.ifBlank { mac }
+    val presence = parseDevicePresence(o)
+    val connectType = parseDeviceConnectType(o)
+    val currentWireless = presence.state == DEVICE_PRESENCE_ONLINE && connectType == "wireless"
+    val wirelessHistory = connectType == "wireless"
+    val ssid = if (wirelessHistory) usableWirelessText(f("ssid").ifBlank { f("lastSsid") }) else ""
+    val band = if (wirelessHistory) usableWirelessText(f("band").ifBlank { f("lastBand") }) else ""
+    val rssi = if (currentWireless) normalizeDeviceRssi(f("rssi").ifBlank { f("lastRssi") }) else ""
+    val rxrate = if (currentWireless) normalizeDeviceRate(f("rxrate").ifBlank { f("lastRxrate") }) else ""
     val ipv6Candidates = retainBestIpv6Candidates(collectDeviceIpv6Candidates(o))
     val ipv6List = ipv6Candidates.map { it.address }
     val realtimeUploadBytes = rateBitsPerSecondToBytesPerSecond(deviceUploadBitsPerSecond(o))
@@ -138,14 +232,14 @@ private fun parseDevice(o: JSONObject?): DeviceItem? {
     return DeviceItem(
         name = name,
         mac = mac,
-        online = o.optBoolean("online", true),
+        online = presence.online,
         ip = f("ip").ifBlank { f("userIp") }.ifBlank { f("lastIp") },
-        ssid = f("ssid").ifBlank { f("lastSsid") },
-        band = f("band").ifBlank { f("lastBand") },
-        rssi = f("rssi").ifBlank { f("lastRssi") },
-        rxrate = f("rxrate").ifBlank { f("lastRxrate") },
-        onlineSince = f("onlineSince").ifBlank { f("onlinetime") },
-        offlineAt = f("offlineAt"),
+        ssid = ssid,
+        band = band,
+        rssi = rssi,
+        rxrate = rxrate,
+        onlineSince = f("onlineSince").ifBlank { f("onlinetime") }.ifBlank { f("onlineTime") },
+        offlineAt = f("offlineAt").ifBlank { f("offlinetime") }.ifBlank { f("offlineTime") },
         onlineDurationText = f("onlineDurationText"),
         lastSeenAt = f("lastSeenAt"),
         todayOnlineDurationSec = o.optLong("todayOnlineDurationSec", 0L).coerceAtLeast(0L),
@@ -159,7 +253,7 @@ private fun parseDevice(o: JSONObject?): DeviceItem? {
         osType = f("osType").ifBlank { f("os") },
         hostName = f("hostName").ifBlank { f("hostname") },
         wolMode = f("wolMode").ifBlank { f("wol") }.ifBlank { f("wolCapable") },
-        connectType = f("connectType").ifBlank { f("connType") }.ifBlank { f("connectionType") },
+        connectType = connectType,
         remark = f("remark").ifBlank { f("note") },
         manualType = f("manualType").ifBlank { f("deviceTypeManual") }.ifBlank { f("typeManual") },
         wolEnabledOverride = boolOrNull(o, "wolEnabled").orElse(boolOrNull(o, "manualWol")).orElse(boolOrNull(o, "wolSwitch")),
@@ -197,7 +291,8 @@ private fun parseDevice(o: JSONObject?): DeviceItem? {
         connectionCount = o.optInt(
             "connectionCount",
             o.optInt("flow_cnt", o.optInt("flowCnt", 0))
-        ).coerceAtLeast(0)
+        ).coerceAtLeast(0),
+        presenceState = presence.state
     )
 }
 
@@ -293,8 +388,12 @@ private fun readDeviceIpv6Value(value: Any?, sourceKey: String, out: MutableList
         null, JSONObject.NULL -> Unit
         is String -> value.split(DEVICE_VALUE_SPLIT).forEach { raw ->
             cleanApiText(raw).takeIf { it.contains(':') }?.let {
-                val primary = sourceKey in setOf("ipv6", "ipv6Address", "globalIpv6", "globalIPv6")
-                out += Ipv6AddressCandidate(it, source = if (primary) "hub_primary" else sourceKey, primary = primary)
+                val firmwarePrimary = sourceKey in setOf("ipv6", "ipv6Address", "globalIpv6", "globalIPv6")
+                out += Ipv6AddressCandidate(
+                    address = it,
+                    source = if (firmwarePrimary) "firmware_user_list_primary" else sourceKey,
+                    primary = false
+                )
             }
         }
         is JSONArray -> for (index in 0 until value.length()) readDeviceIpv6Value(value.opt(index), sourceKey, out)
@@ -312,7 +411,7 @@ private fun readDeviceIpv6Value(value: Any?, sourceKey: String, out: MutableList
                     state = state,
                     source = source,
                     lastSeenAt = firstIpv6Timestamp(value),
-                    primary = value.optBoolean("primary", false),
+                    primary = sourceKey in setOf("ipv6Candidates", "ipv6Records") && value.optBoolean("primary", false),
                     currentPrefix = value.optBoolean("currentPrefix", false),
                     historical = value.optBoolean("historical", false)
                 )
@@ -330,7 +429,7 @@ private fun readDeviceIpv6Value(value: Any?, sourceKey: String, out: MutableList
                             state = state,
                             source = source,
                             lastSeenAt = meta?.let(::firstIpv6Timestamp),
-                            primary = meta?.optBoolean("primary", false) ?: false,
+                            primary = sourceKey in setOf("ipv6Candidates", "ipv6Records") && (meta?.optBoolean("primary", false) ?: false),
                             currentPrefix = meta?.optBoolean("currentPrefix", false) ?: false,
                             historical = meta?.optBoolean("historical", false) ?: false
                         )
@@ -352,10 +451,19 @@ private fun firstIpv6Timestamp(o: JSONObject): Long? {
 
 fun DeviceItem.toJson(): JSONObject =
     retainBestIpv6Candidates(ipv6Candidates, ipv6.map { Ipv6AddressCandidate(it) }).let { retained ->
+        val normalizedPresence = effectivePresenceState()
         JSONObject()
         .put("name", name)
         .put("mac", mac)
-        .put("online", online)
+        .put(
+            "online",
+            if (normalizedPresence == DEVICE_PRESENCE_UNKNOWN || normalizedPresence == DEVICE_PRESENCE_ONLINE_UNCONFIRMED) {
+                JSONObject.NULL
+            } else {
+                online
+            }
+        )
+        .put("presenceState", normalizedPresence)
         .put("ip", ip)
         .put("ssid", ssid)
         .put("band", band)

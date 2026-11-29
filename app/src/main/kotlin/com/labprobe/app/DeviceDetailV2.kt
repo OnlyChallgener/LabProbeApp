@@ -64,6 +64,8 @@ fun DeviceDetailScreen(
     val profile = remember(device) { inferDeviceProfile(device) }
     val ipv6 = remember(device.ipv6, device.ipv6Candidates) { device.pickIpv6().best.orEmpty() }
     val wifi = hasWifiInfo(device)
+    val wired = normalizeConnectType(device.connectType) == "wire"
+    val connectionKnown = wifi || wired
     val signal = cleanApiText(device.rssi).takeIf { it.isNotBlank() }?.let { if (it.endsWith("dBm", true)) it else "$it dBm" } ?: "--"
     val rate = cleanApiText(device.rxrate).ifBlank { "--" }
     val band = if (wifi) cleanApiText(device.band).ifBlank { "Wi-Fi" } else "有线"
@@ -104,7 +106,7 @@ fun DeviceDetailScreen(
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         Text(device.remark.ifBlank { device.name.ifBlank { device.mac } }, style = LabTypography.CardTitle, maxLines = 2, overflow = TextOverflow.Clip)
-                        LabStatusBadge(device.online)
+                        LabStatusBadge(device.online, label = device.presenceLabel())
                     }
                     Text(
                         // 厂商/类型/主机名在「设备信息」卡里都有；头部这一行只放别处没有的 Wi-Fi 名。
@@ -125,12 +127,20 @@ fun DeviceDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         DeviceHeroMetricPill(
-                            icon = if (wifi) Icons.Rounded.Wifi else Icons.Rounded.Lan,
-                            title = if (wifi) "$band Wi-Fi" else "有线网络",
+                            icon = when {
+                                wifi -> Icons.Rounded.Wifi
+                                wired -> Icons.Rounded.Lan
+                                else -> Icons.Rounded.DeviceUnknown
+                            },
+                            title = when {
+                                wifi -> "$band Wi-Fi"
+                                wired -> "有线网络"
+                                else -> "接入方式未知"
+                            },
                             // 信号强度只在「无线信号」那一格出现，这里再写一遍就是
                             // 同一个数在页面上出现两次。
-                            subtitle = if (device.online) "已连接" else "离线",
-                            accent = if (wifi) LabV2.Amber else LabV2.Primary,
+                            subtitle = if (device.online) "已连接" else if (connectionKnown) "离线" else "状态未知",
+                            accent = if (wifi) LabV2.Amber else if (wired) LabV2.Primary else LabV2.InkMuted,
                             modifier = Modifier.weight(1f)
                         )
                         DeviceHeroMetricPill(
@@ -141,10 +151,22 @@ fun DeviceDetailScreen(
                             modifier = Modifier.weight(1f)
                         )
                         DeviceHeroMetricPill(
-                            icon = if (wifi) Icons.Rounded.SignalCellularAlt else Icons.Rounded.SettingsEthernet,
-                            title = if (wifi && signal != "--") signal else if (device.online) "良好" else "--",
-                            subtitle = if (wifi) "无线信号" else "网线直连",
-                            accent = if (wifi) LabV2.Cyan else LabV2.Primary,
+                            icon = when {
+                                wifi -> Icons.Rounded.SignalCellularAlt
+                                wired -> Icons.Rounded.SettingsEthernet
+                                else -> Icons.Rounded.DeviceUnknown
+                            },
+                            title = when {
+                                wifi && signal != "--" -> signal
+                                device.online && connectionKnown -> "良好"
+                                else -> "--"
+                            },
+                            subtitle = when {
+                                wifi -> "无线信号"
+                                wired -> "网线直连"
+                                else -> "接入方式"
+                            },
+                            accent = if (wifi) LabV2.Cyan else if (wired) LabV2.Primary else LabV2.InkMuted,
                             modifier = Modifier.weight(1f)
                         )
                         // 「在网时长」不在这里出现：它和下面「连接概览·在线」「在线统计·

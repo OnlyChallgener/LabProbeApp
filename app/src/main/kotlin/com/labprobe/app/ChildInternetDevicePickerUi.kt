@@ -454,12 +454,10 @@ internal fun CandidateDeviceRow(
     }
     val displayName = matchedDevice?.let { deviceDisplayName(it) } ?: candidate.displayName
     val isOnline = matchedDevice?.online ?: candidate.online
-    val isWifi = matchedDevice?.let { hasWifiInfo(it) } ?: (candidate.connectType.contains("wifi", ignoreCase = true) || candidate.connectType.contains("wireless", ignoreCase = true))
-    val connectionLabel = if (isWifi) {
-        val band = matchedDevice?.band.orEmpty()
-        if (band.isNotBlank()) "$band Wi-Fi" else "无线 Wi-Fi"
-    } else {
-        "有线直连"
+    val connectionText = matchedDevice?.let { connectionLabel(it) } ?: when (normalizeConnectType(candidate.connectType)) {
+        "wireless" -> "无线 Wi-Fi"
+        "wire" -> "有线直连"
+        else -> "接入方式未知"
     }
 
     Row(
@@ -505,7 +503,7 @@ internal fun CandidateDeviceRow(
                         )
                     }
                 }
-                Text(connectionLabel,
+                Text(connectionText,
                 style = LabTypography.Caption.copy(color = LabV2.InkMuted),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

@@ -43,10 +43,11 @@ fun aggregateOfflineDevices(
     val onlineMacs = online.map { cleanMac(it.mac) }.filter(String::isNotBlank).toSet()
     val onlineIdentities = online.map(::offlineDeviceIdentity).filterNot { it == "mac:" }.toSet()
     return archived.asSequence()
+        .filter { it.isConfirmedOffline() }
         .filterNot { cleanMac(it.mac) in onlineMacs }
         .filterNot { offlineDeviceIdentity(it) in onlineIdentities }
         .filterNot { offlineDeviceIdentity(it) in hiddenKeys }
-        .map { it.copy(online = false) }
+        .map { it.withPresenceState(DEVICE_PRESENCE_OFFLINE) }
         .groupBy(::offlineDeviceIdentity)
         .mapNotNull { (_, devices) -> devices.maxByOrNull { offlineDeviceSortKey(it) } }
         .sortedByDescending { offlineDeviceSortKey(it) }

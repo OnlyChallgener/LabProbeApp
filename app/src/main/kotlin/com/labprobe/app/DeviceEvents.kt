@@ -31,62 +31,126 @@ private class EventTimestampCache {
     }
 }
 
+internal fun mergeDeviceSnapshot(old: DeviceItem, fresh: DeviceItem): DeviceItem {
+    val freshPresence = fresh.effectivePresenceState()
+    val mergedPresence = when {
+        fresh.isConfirmedOnline() -> DEVICE_PRESENCE_ONLINE
+        fresh.isConfirmedOffline() -> DEVICE_PRESENCE_OFFLINE
+        else -> freshPresence
+    }
+    val mergedOnline = mergedPresence == DEVICE_PRESENCE_ONLINE
+    val oldConnectType = normalizeConnectType(old.connectType)
+    val freshConnectType = normalizeConnectType(fresh.connectType)
+    val mergedConnectType = when {
+        freshConnectType != "unknown" -> freshConnectType
+        mergedPresence == DEVICE_PRESENCE_OFFLINE && oldConnectType == "wire" -> "unknown"
+        oldConnectType != "unknown" -> oldConnectType
+        else -> "unknown"
+    }
+    val currentWireless = mergedOnline && mergedConnectType == "wireless"
+    val wirelessHistory = mergedConnectType == "wireless"
+    val continuousOnline = old.isConfirmedOnline() && fresh.isConfirmedOnline()
+    val oldTodayValid = old.todayOnlineDate == LocalDate.now().toString()
+    val mergedIpv6 = mergeIpv6Candidates(
+        fresh.ipv6Candidates,
+        fresh.ipv6.map { Ipv6AddressCandidate(it) },
+        old.ipv6Candidates,
+        old.ipv6.map { Ipv6AddressCandidate(it) }
+    ).take(24)
+    val oldHasManualIdentity = old.remark.isNotBlank() || old.manualType.isNotBlank()
+    val oldNameIsUsable = old.name.isNotBlank() &&
+        !old.name.equals(old.mac, ignoreCase = true) &&
+        old.name.lowercase(Locale.ROOT) !in setOf("unknown", "device", "未知设备")
+
+    return fresh.copy(
+        name = when {
+            oldHasManualIdentity -> old.name.ifBlank { fresh.name }
+            oldNameIsUsable -> old.name
+            else -> fresh.name.ifBlank { old.name }
+        },
+        online = mergedOnline,
+        presenceState = mergedPresence,
+        ip = fresh.ip.ifBlank { old.ip },
+        ssid = when {
+            currentWireless -> fresh.ssid
+            wirelessHistory -> fresh.ssid.ifBlank { old.ssid }
+            else -> ""
+        },
+        band = when {
+            currentWireless -> fresh.band
+            wirelessHistory -> fresh.band.ifBlank { old.band }
+            else -> ""
+        },
+        rssi = if (currentWireless) fresh.rssi else "",
+        rxrate = if (currentWireless) fresh.rxrate else "",
+        onlineSince = if (continuousOnline) {
+            old.onlineSince.ifBlank { fresh.onlineSince }
+        } else {
+            fresh.onlineSince.ifBlank { old.onlineSince }
+        },
+        offlineAt = fresh.offlineAt.ifBlank { old.offlineAt },
+        onlineDurationText = if (continuousOnline) {
+            mergeContinuousOnlineDuration(old.onlineDurationText, fresh.onlineDurationText)
+        } else {
+            fresh.onlineDurationText.ifBlank { old.onlineDurationText }
+        },
+        todayOnlineDurationSec = when {
+            fresh.todayOnlineDate.isNotBlank() -> fresh.todayOnlineDurationSec
+            oldTodayValid -> old.todayOnlineDurationSec
+            else -> 0L
+        },
+        todayOnlineDurationText = when {
+            fresh.todayOnlineDate.isNotBlank() -> fresh.todayOnlineDurationText
+            oldTodayValid -> old.todayOnlineDurationText
+            else -> ""
+        },
+        todayOnlineDate = fresh.todayOnlineDate.ifBlank { old.todayOnlineDate.takeIf { oldTodayValid }.orEmpty() },
+        lastSeenAt = fresh.lastSeenAt.ifBlank { old.lastSeenAt },
+        ipv6 = mergedIpv6.map { it.address },
+        ipv6Candidates = mergedIpv6,
+        manufacture = fresh.manufacture.ifBlank { old.manufacture },
+        devModel = fresh.devModel.ifBlank { old.devModel },
+        devType = fresh.devType.ifBlank { old.devType },
+        osType = fresh.osType.ifBlank { old.osType },
+        hostName = fresh.hostName.ifBlank { old.hostName },
+        wolMode = fresh.wolMode.ifBlank { old.wolMode },
+        connectType = mergedConnectType,
+        remark = old.remark.ifBlank { fresh.remark },
+        manualType = old.manualType.ifBlank { fresh.manualType },
+        wolEnabledOverride = old.wolEnabledOverride ?: fresh.wolEnabledOverride,
+        followedOverride = when {
+            old.followedOverride == true || fresh.followedOverride == true -> true
+            old.followedOverride == false || fresh.followedOverride == false -> false
+            else -> null
+        },
+        todayUpload = fresh.todayUpload.ifBlank { old.todayUpload },
+        todayDownload = fresh.todayDownload.ifBlank { old.todayDownload },
+        totalUpload = fresh.totalUpload.ifBlank { old.totalUpload },
+        totalDownload = fresh.totalDownload.ifBlank { old.totalDownload }
+    )
+}
+
+private fun mergeContinuousOnlineDuration(old: String, fresh: String): String {
+    if (old.isBlank()) return fresh
+    if (fresh.isBlank()) return old
+    val oldSeconds = parseDurationSeconds(old)
+    val freshSeconds = parseDurationSeconds(fresh)
+    return when {
+        oldSeconds == null -> fresh
+        freshSeconds == null -> old
+        freshSeconds >= oldSeconds -> fresh
+        else -> old
+    }
+}
+
 fun mergeDeviceCache(old: List<DeviceItem>, fresh: List<DeviceItem>): List<DeviceItem> {
     val oldByMac = old.associateBy { cleanMac(it.mac) }
     val freshKeys = fresh.map { cleanMac(it.mac) }.toSet()
     val merged = fresh.map { n ->
-        val o = oldByMac[cleanMac(n.mac)]
-        if (!n.online && o != null) {
-            val oldTodayValid = o.todayOnlineDate == LocalDate.now().toString()
-            val mergedIpv6 = retainBestIpv6Candidates(
-                n.ipv6Candidates,
-                n.ipv6.map { Ipv6AddressCandidate(it) },
-                o.ipv6Candidates,
-                o.ipv6.map { Ipv6AddressCandidate(it) }
-            )
-            n.copy(
-                ip = n.ip.ifBlank { o.ip },
-                ssid = n.ssid.ifBlank { o.ssid },
-                band = n.band.ifBlank { o.band },
-                rssi = n.rssi.ifBlank { o.rssi },
-                rxrate = n.rxrate.ifBlank { o.rxrate },
-                onlineSince = n.onlineSince.ifBlank { o.onlineSince },
-                offlineAt = n.offlineAt.ifBlank { o.offlineAt },
-                onlineDurationText = n.onlineDurationText.ifBlank { o.onlineDurationText },
-                todayOnlineDurationSec = when {
-                    n.todayOnlineDate.isNotBlank() -> n.todayOnlineDurationSec
-                    oldTodayValid -> o.todayOnlineDurationSec
-                    else -> 0L
-                },
-                todayOnlineDurationText = when {
-                    n.todayOnlineDate.isNotBlank() -> n.todayOnlineDurationText
-                    oldTodayValid -> o.todayOnlineDurationText
-                    else -> ""
-                },
-                todayOnlineDate = n.todayOnlineDate.ifBlank { o.todayOnlineDate.takeIf { oldTodayValid }.orEmpty() },
-                lastSeenAt = n.lastSeenAt.ifBlank { o.lastSeenAt },
-                ipv6 = mergedIpv6.map { it.address },
-                ipv6Candidates = mergedIpv6,
-                manufacture = n.manufacture.ifBlank { o.manufacture },
-                devModel = n.devModel.ifBlank { o.devModel },
-                devType = n.devType.ifBlank { o.devType },
-                osType = n.osType.ifBlank { o.osType },
-                hostName = n.hostName.ifBlank { o.hostName },
-                wolMode = n.wolMode.ifBlank { o.wolMode },
-                connectType = n.connectType.ifBlank { o.connectType },
-                remark = n.remark.ifBlank { o.remark },
-                manualType = n.manualType.ifBlank { o.manualType },
-                wolEnabledOverride = n.wolEnabledOverride ?: o.wolEnabledOverride,
-                followedOverride = n.followedOverride ?: o.followedOverride,
-                todayUpload = n.todayUpload.ifBlank { o.todayUpload },
-                todayDownload = n.todayDownload.ifBlank { o.todayDownload },
-                totalUpload = n.totalUpload.ifBlank { o.totalUpload },
-                totalDownload = n.totalDownload.ifBlank { o.totalDownload }
-            )
-        } else n.withPreviousModel(o)
+        oldByMac[cleanMac(n.mac)]?.let { mergeDeviceSnapshot(it, n) } ?: n
     }.toMutableList()
-    old.filter { !it.online && cleanMac(it.mac) !in freshKeys }.forEach { merged += it }
-    return merged.map(DeviceItem::retainIpv6Candidates)
+    old.filter { it.isConfirmedOffline() && cleanMac(it.mac) !in freshKeys }.forEach { merged += it }
+    return merged
 }
 
 internal fun DeviceItem.withPreviousModel(previous: DeviceItem?): DeviceItem {

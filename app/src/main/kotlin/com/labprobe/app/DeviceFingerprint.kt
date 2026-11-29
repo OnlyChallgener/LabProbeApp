@@ -202,12 +202,26 @@ fun hasWifiInfo(d: DeviceItem): Boolean {
     val rssi = cleanApiText(d.rssi)
     val band = cleanApiText(d.band)
     val rate = cleanApiText(d.rxrate)
-    val conn = cleanApiText(d.connectType).lowercase(Locale.getDefault())
-    if (conn.contains("wired") || conn.contains("ethernet") || conn.contains("有线") || conn == "lan") return false
-    return ssid.isNotBlank() || rssi.isNotBlank() || band.isNotBlank() || rate.isNotBlank() || conn.contains("wifi") || conn.contains("wireless") || conn.contains("无线")
+    val conn = normalizeConnectType(d.connectType)
+    if (conn == "wire") return false
+    return ssid.isNotBlank() || rssi.isNotBlank() || band.isNotBlank() || rate.isNotBlank() || conn == "wireless"
 }
 
-fun connectionLabel(d: DeviceItem): String = if (hasWifiInfo(d)) "无线连接" else "有线设备"
+internal fun normalizeConnectType(raw: String): String {
+    val text = cleanApiText(raw).trim().lowercase(Locale.ROOT)
+    return when {
+        text.isBlank() -> "unknown"
+        listOf("wireless", "wifi", "wlan", "无线", "wi-fi").any(text::contains) -> "wireless"
+        listOf("wired", "ethernet", "有线", "lan", "wire").any(text::contains) -> "wire"
+        else -> "unknown"
+    }
+}
+
+fun connectionLabel(d: DeviceItem): String = when (normalizeConnectType(d.connectType)) {
+    "wireless" -> "无线连接"
+    "wire" -> "有线连接"
+    else -> "接入方式未知"
+}
 
 fun bestIpv6ForDisplay(v6: List<String>): String = pickBestIpv6(v6).best.orEmpty()
 

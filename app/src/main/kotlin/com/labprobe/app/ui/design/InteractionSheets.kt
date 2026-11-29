@@ -181,7 +181,7 @@ fun LabDeviceDetailSheet(state: AppState, device: DeviceItem, onDismiss: () -> U
                 Text(device.remark.ifBlank { device.name.ifBlank { device.mac } }, fontSize = 19.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${profile.label} · ${connectionLabel(device)}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .55f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            LabStatusBadge(device.online)
+            LabStatusBadge(device.online, label = device.presenceLabel())
         }
 
         LabSection("网络") {
