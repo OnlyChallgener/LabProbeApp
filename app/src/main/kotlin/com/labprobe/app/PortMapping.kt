@@ -642,7 +642,7 @@ internal suspend fun loadCanonicalPortMappingDevices(api: HubApi, cache: PortMap
     }
 }
 
-private const val PORT_MAP_DEVICE_STICKY_MS = 10 * 60 * 1000L
+internal const val PORT_MAP_DEVICE_STICKY_MS = 10 * 60 * 1000L
 
 
 

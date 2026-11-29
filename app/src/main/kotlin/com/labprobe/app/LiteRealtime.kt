@@ -3,7 +3,6 @@ package com.labprobe.app
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,7 +16,7 @@ class LiteRealtimeApi(private val prefs: AppPrefs) {
     private val targetHub = prefs.hub
     private val targetToken = prefs.token
     private val targetDns = prefs.hubDns
-    private val client = OkHttpClient.Builder()
+    private val client = hubTransportClient()
         .dns(CustomDns(targetDns))
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(2, TimeUnit.SECONDS)
@@ -37,7 +36,7 @@ class LiteRealtimeApi(private val prefs: AppPrefs) {
     private suspend fun get(path: String): JSONObject = withContext(Dispatchers.IO) {
         requireOriginalConnection()
         check(!prefs.pendingHubIdentity) { "正在确认目标路由器身份" }
-        val base = normalizeBaseUrl(targetHub)
+        val base = validateHubTransportAddress(targetHub)
         if (base.isBlank()) error("Hub 地址为空")
         val request = Request.Builder()
             .url(base + path)
@@ -63,11 +62,6 @@ class LiteRealtimeApi(private val prefs: AppPrefs) {
         }
     }
 
-    private fun normalizeBaseUrl(raw: String): String {
-        val clean = raw.trim().trimEnd('/')
-        if (clean.isBlank()) return ""
-        return if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
-    }
 }
 
 internal data class ReceivedLiteRealtimeSample(val payload: JSONObject, val receivedAtElapsedMs: Long)

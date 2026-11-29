@@ -2,6 +2,7 @@ package com.labprobe.app
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,6 +30,25 @@ class MappingServiceRecognitionTest {
         devType = devType,
         manualType = manualType,
     )
+
+    @Test fun upnpIconsUseTheCurrentUnfavoritedDeviceAndItsManualType() {
+        val address = "192.168.1.55"
+        val phone = device("Huawei Mate60", address)
+        assertEquals("huawei_phone", upnpRuleDeviceProfile(address, listOf(phone))?.type)
+        assertEquals("server", upnpRuleDeviceProfile(address, listOf(phone.copy(manualType = "server")))?.type)
+        assertNull(upnpRuleDeviceProfile("192.168.1.56", listOf(phone)))
+    }
+
+    @Test fun upnpIconsAvoidStaleOrConflictingIpOwnership() {
+        val address = "192.168.1.55"
+        val now = 1_795_874_400_000L
+        val historical = device("iPhone", address).copy(online = false, lastSeenAt = (now - 60_000).toString())
+        val reassigned = device("Printer", address).copy(mac = "AA:BB:CC:DD:EE:02")
+        assertEquals("iphone", upnpRuleDeviceProfile(address, listOf(historical), now)?.type)
+        assertNull(upnpRuleDeviceProfile(address, listOf(historical), now + PORT_MAP_DEVICE_STICKY_MS))
+        assertEquals("printer", upnpRuleDeviceProfile(address, listOf(historical, reassigned), now)?.type)
+        assertNull(upnpRuleDeviceProfile(address, listOf(historical.copy(online = true), reassigned), now))
+    }
 
     @Test fun explicitTypeAlwaysWinsOverNameDeviceAndPort() {
         val result = recognizeMappingService(

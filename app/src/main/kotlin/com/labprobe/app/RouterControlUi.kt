@@ -79,6 +79,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val RouterBlue = Color(0xFF0284C7)
@@ -310,6 +313,7 @@ fun MappingAndUpnpScreen(
     onOpenSsh: (String, Int) -> Unit = { _, _ -> },
     onOpenWireGuard: () -> Unit = {},
     onOpenFavorites: () -> Unit = {},
+    deviceState: AppState? = null,
 ) {
     val scope = rememberCoroutineScope()
     val repository = remember(prefs.hub, prefs.token, prefs.hubDns) { RouterRepositoryRegistry.get(prefs) }
@@ -353,7 +357,7 @@ fun MappingAndUpnpScreen(
                     onOpenFavorites = onOpenFavorites,
                 )
                 "portMapping" -> NativePortMappingPage(prefs, capabilityResource.value?.nativePortMapping ?: true)
-                else -> UpnpPage(prefs, capabilityResource.value?.upnp ?: true)
+                else -> UpnpPage(prefs, capabilityResource.value?.upnp ?: true, deviceState)
             }
         }
     }
@@ -956,7 +960,7 @@ private fun NativePortDevicePickerDialog(
 }
 
 @Composable
-private fun UpnpPage(prefs: AppPrefs, upnpCapabilitySupported: Boolean) {
+private fun UpnpPage(prefs: AppPrefs, upnpCapabilitySupported: Boolean, deviceState: AppState?) {
     val repository = remember(prefs.hub, prefs.token, prefs.hubDns) { RouterRepositoryRegistry.get(prefs) }
     val resource by repository.upnp.collectAsState()
     val wanResource by repository.wans.collectAsState()
@@ -965,6 +969,13 @@ private fun UpnpPage(prefs: AppPrefs, upnpCapabilitySupported: Boolean) {
     val mappingCache = remember(prefs.hub, prefs.token) { PortMappingMemoryCache.forScope(prefs.hub, prefs.token) }
     val deviceApi = remember(prefs.hub, prefs.token, prefs.hubDns) { HubApi(prefs) }
     var devices by remember(mappingCache) { mutableStateOf(mappingCache.devices) }
+    val watched = deviceState?.devices.orEmpty()
+    val online = deviceState?.onlineDevices.orEmpty()
+    val offline = deviceState?.offlineDevices.orEmpty()
+    val overrides = deviceState?.deviceOverrides ?: remember(mappingCache) { parseDeviceOverrides(prefs.deviceOverridesJson) }
+    val iconDevices = remember(watched, online, offline, devices, overrides) {
+        mergeSharedDeviceState(offline + watched, online).ifEmpty { applyDeviceOverrides(devices, overrides) }
+    }
     var actionError by remember { mutableStateOf("") }
     var confirmDisable by remember { mutableStateOf(false) }
     val favorites = prefs.favoriteShortcuts()
@@ -1077,7 +1088,7 @@ private fun UpnpPage(prefs: AppPrefs, upnpCapabilitySupported: Boolean) {
             }
             if (resource.value != null && state.mappings.isEmpty()) item { CompactEmpty("暂无动态映射", "内网设备申请 UPnP 端口后会显示在这里", RouterGlyph.Upnp, null) }
             items(state.mappings, key = { "${it.clientIp}|${it.protocol}|${it.internalPort}|${it.externalPort}|${it.name}" }) { row ->
-                UpnpRuleCard(row, devices, favoriteHints, mappingStatus, mappingStatusColor)
+                UpnpRuleCard(row, devices, iconDevices, favoriteHints, mappingStatus, mappingStatusColor)
             }
         }
     }
@@ -1117,16 +1128,46 @@ private fun UpnpWanSelector(value: String, options: List<String>, onPick: (Strin
     }
 }
 
+private val upnpDeviceTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+
+internal fun upnpRuleDeviceProfile(
+    clientIp: String,
+    devices: List<DeviceItem>,
+    nowMillis: Long = System.currentTimeMillis(),
+): DeviceVisualProfile? {
+    val address = clientIp.trim()
+    val octets = address.split('.')
+    if (octets.size != 4 || octets.any { (it.toIntOrNull() ?: -1) !in 0..255 } || address == "0.0.0.0") return null
+
+    val matches = devices.filter { it.mac.isNotBlank() && it.ip.trim() == address }
+    val active = matches.filter { it.online }
+    val candidates = active.ifEmpty {
+        matches.filter { device ->
+            sequenceOf(device.lastSeenAt, device.offlineAt).mapNotNull { raw ->
+                parseIpv6Timestamp(raw) ?: runCatching {
+                    LocalDateTime.parse(raw, upnpDeviceTimeFormat)
+                        .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                }.getOrNull()
+            }.any { nowMillis - it in 0L..PORT_MAP_DEVICE_STICKY_MS }
+        }
+    }
+    // An IP can be reissued by DHCP. Prefer current owners and only use an
+    // unambiguous recent historical association for an unclaimed address.
+    return candidates.distinctBy { cleanMac(it.mac) }.singleOrNull()?.let(::inferDeviceProfile)
+}
+
 @Composable
 private fun UpnpRuleCard(
     row: UpnpMapping,
     devices: List<DeviceItem>,
+    iconDevices: List<DeviceItem>,
     favoriteHints: List<FavoriteServiceHint>,
     status: String,
     statusColor: Color,
 ) {
     val protocol = row.protocol.uppercase(Locale.ROOT).ifBlank { "TCP" }
     val device = devices.firstOrNull { it.ip.trim() == row.clientIp.trim() }
+    val iconProfile = remember(row.clientIp, iconDevices) { upnpRuleDeviceProfile(row.clientIp, iconDevices) }
     val recognition = remember(row, devices, favoriteHints) {
         recognizeMappingService(
             name = row.name,
@@ -1159,7 +1200,7 @@ private fun UpnpRuleCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            FavoriteIcon("builtin", recognition.iconId, 40)
+            LabMiniDeviceIcon(iconProfile?.iconKey ?: "unknown", iconProfile?.accent ?: DEVICE_ICON_ACCENT, sizeDp = 40)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(

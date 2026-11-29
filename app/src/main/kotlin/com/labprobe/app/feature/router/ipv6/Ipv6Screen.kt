@@ -66,15 +66,12 @@ import com.labprobe.app.LabCoreSurface
 import com.labprobe.app.LabInfoRow
 import com.labprobe.app.LabTypography
 import com.labprobe.app.LabV2
-import com.labprobe.app.RouterRepositoryRegistry
 import com.labprobe.app.isWorkspaceBe50
 
 @Composable
 fun Ipv6Screen(prefs: AppPrefs, onBack: () -> Unit) {
     val supportsRelay = !isWorkspaceBe50(prefs)
     val repository = remember(prefs.hub, prefs.token, prefs.hubDns) { Ipv6Repository(prefs) }
-    val routerRepository = remember(prefs.hub, prefs.token, prefs.hubDns) { RouterRepositoryRegistry.get(prefs) }
-    val wanResource by routerRepository.wans.collectAsState()
     val viewModel = remember(repository, supportsRelay) { Ipv6ViewModel(repository, supportsRelay) }
     var showingClients by remember { mutableStateOf(false) }
 
@@ -83,9 +80,6 @@ fun Ipv6Screen(prefs: AppPrefs, onBack: () -> Unit) {
     }
     LaunchedEffect(viewModel) {
         viewModel.load()
-    }
-    LaunchedEffect(routerRepository) {
-        routerRepository.refreshWans()
     }
     BackHandler(enabled = showingClients) {
         showingClients = false
@@ -97,9 +91,7 @@ fun Ipv6Screen(prefs: AppPrefs, onBack: () -> Unit) {
     }
 
     val state by viewModel.state.collectAsState()
-    val wanOptions = (wanResource.value?.wans
-        ?.filter { it.configured && it.enabled && "ipv6" in it.families }
-        ?.map { it.wanId }.orEmpty() + state.config?.wans?.map { it.wanId }.orEmpty())
+    val wanOptions = state.config?.wans.orEmpty().map { it.wanId }
         .distinct()
         .sortedWith(WAN_ID_ORDER)
     DetailShell(
@@ -185,7 +177,7 @@ private fun Ipv6StatusCard(state: Ipv6UiState, onRefresh: () -> Unit) {
 @Composable
 private fun WanIpv6Card(form: Ipv6FormState, supportsRelay: Boolean, onUpdate: ((Ipv6FormState) -> Ipv6FormState) -> Unit) {
     Ipv6SectionCard(
-        title = "WAN IPv6",
+        title = "${form.wanId.uppercase()} IPv6",
         subtitle = "上网连接与 DNS 服务",
         icon = Icons.Rounded.Public,
         accent = LabV2.Cyan,

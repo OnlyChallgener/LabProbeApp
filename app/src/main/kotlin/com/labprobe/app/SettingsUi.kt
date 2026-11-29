@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private val SettingsCardShape = RoundedCornerShape(18.dp)
+private val SettingsLeadingIconShape = RoundedCornerShape(10.dp)
 private val SettingsTitleSize = 14.5.sp
 
 @Composable
@@ -104,7 +104,7 @@ internal fun SettingsExpandableCard(
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(
-                Modifier.fillMaxWidth().clip(SettingsCardShape).clickable(onClick = onToggle),
+                Modifier.fillMaxWidth().clip(SettingsLeadingIconShape).clickable(onClick = onToggle),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 leading()
@@ -307,7 +307,7 @@ internal fun SettingsRoundedIconContainer(
     content: @Composable BoxScope.() -> Unit,
 ) {
     Box(
-        modifier.requiredSize(38.dp).aspectRatio(1f).clip(RoundedCornerShape(10.dp)).background(background),
+        modifier.requiredSize(38.dp).clip(SettingsLeadingIconShape).background(background),
         contentAlignment = Alignment.Center,
         content = content,
     )

@@ -3756,6 +3756,7 @@ private fun LabProbeWorkspaceApp(
                         "tool_portmap" -> MappingAndUpnpScreen(
                             prefs,
                             backFromTool,
+                            deviceState = state,
                             onOpenSsh = { host, port ->
                                 prefs.sshHost = host
                                 prefs.sshPort = port.toString()
@@ -13063,7 +13064,7 @@ class HubApi(private val prefs: AppPrefs, hubOverride: String? = null, tokenOver
     private val targetToken = tokenOverride ?: prefs.token
     private val connectionKey = HubConnectionRequests.key(prefs.workspaceId, targetHub, targetToken)
     private val connectionGeneration = HubConnectionRequests.generation(connectionKey)
-    private val client = OkHttpClient.Builder()
+    private val client = hubTransportClient()
         .dns(CustomDns(prefs.hubDns))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)

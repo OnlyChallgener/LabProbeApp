@@ -63,7 +63,11 @@ class Ipv6ViewModel(private val repository: Ipv6Repository, private val supports
                     ?: config.wans.firstOrNull()?.wanId
                     ?: config.wan.wanId
             } ?: old.selectedWanId
-            val statusResult = safeCall { repository.status(selectedWanId) }
+            val statusResult = safeCall {
+                repository.status(selectedWanId).also {
+                    check(it.wanId.equals(selectedWanId, true)) { "Hub 未返回 ${selectedWanId.uppercase()} 的 IPv6 状态" }
+                }
+            }
             if (requestGeneration != generation) return@launch
             val error = listOfNotNull(
                 statusResult.exceptionOrNull()?.message,
@@ -71,7 +75,8 @@ class Ipv6ViewModel(private val repository: Ipv6Repository, private val supports
             ).firstOrNull().orEmpty()
             _state.value = _state.value.copy(
                 selectedWanId = selectedWanId,
-                status = statusResult.getOrNull() ?: old.status,
+                status = statusResult.getOrNull()
+                    ?: old.status?.takeIf { it.wanId.equals(selectedWanId, true) },
                 config = latestConfig ?: old.config,
                 form = latestConfig?.let { Ipv6FormState.from(it, selectedWanId) } ?: old.form,
                 loading = false,
@@ -83,15 +88,14 @@ class Ipv6ViewModel(private val repository: Ipv6Repository, private val supports
 
     fun selectWan(wanId: String) {
         val old = _state.value
-        if (old.selectedWanId == wanId || old.saving) return
-        generation++
+        val config = old.config ?: return
+        if (old.selectedWanId.equals(wanId, true) || old.saving || old.loading) return
+        if (config.wans.none { it.wanId.equals(wanId, true) }) return
+        val form = Ipv6FormState.from(config, wanId)
         _state.value = old.copy(
             selectedWanId = wanId,
             status = null,
-            config = null,
-            form = Ipv6FormState(wanId = wanId),
-            loading = true,
-            refreshing = false,
+            form = form,
             error = "",
             notice = "",
         )
@@ -127,6 +131,7 @@ class Ipv6ViewModel(private val repository: Ipv6Repository, private val supports
             val config = saved.getOrNull()
             if (config != null) {
                 val refreshedStatus = safeCall { repository.status(old.form.wanId) }.getOrNull()
+                    ?.takeIf { it.wanId.equals(old.form.wanId, true) }
                 _state.value = _state.value.copy(
                     status = refreshedStatus ?: _state.value.status,
                     config = config,

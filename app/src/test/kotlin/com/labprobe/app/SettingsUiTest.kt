@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -84,13 +85,13 @@ class SettingsUiTest {
     @Test fun settingsIconContainerIsSquareRoundedBlock() {
         compose.setContent {
             MaterialTheme {
-                SettingsRoundedIconContainer(
-                    background = androidx.compose.ui.graphics.Color.Blue,
-                    modifier = Modifier.testTag("settings-icon"),
-                ) { Text("图标") }
+                SettingsExpandableCard(title = "连接设置", expanded = true, onToggle = {}, leading = {
+                    SettingsRoundedIconContainer(background = Color.Blue, modifier = Modifier.testTag("settings-icon")) {}
+                }) {}
             }
         }
-        val bounds = compose.onNodeWithTag("settings-icon").fetchSemanticsNode().boundsInRoot
+        val icon = compose.onNodeWithTag("settings-icon", useUnmergedTree = true)
+        val bounds = icon.fetchSemanticsNode().boundsInRoot
         val expected = with(compose.density) { 38.dp.toPx() }
         assertEquals(expected, bounds.width, 1f)
         assertEquals(expected, bounds.height, 1f)

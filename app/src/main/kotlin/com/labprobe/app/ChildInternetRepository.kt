@@ -193,15 +193,13 @@ class RealChildInternetRepository internal constructor(
     private val operationTimeoutMs: Long = CHILD_GUARD_OPERATION_TIMEOUT_MS,
     private val commandPollMs: Long = COMMAND_POLL_MS,
     private val cacheNamespace: String = routerId,
-    private val officialSync: OfficialMembershipSync? = null,
 ) : ChildInternetRepository {
     constructor(
         prefs: AppPrefs,
         routerId: String = "default",
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     ) : this(routerId, HubChildGuardTransport(prefs), SharedChildGuardCache(prefs), scope,
-        cacheNamespace = childGuardCacheNamespace(routerId, prefs.workspaceId, prefs.hub, prefs.token, prefs.hubDns),
-        officialSync = OfficialMembershipSync(prefs))
+        cacheNamespace = childGuardCacheNamespace(routerId, prefs.workspaceId, prefs.hub, prefs.token, prefs.hubDns))
 
     private val api get() = ChildGuardHubApi(transport, routerId)
     private var refreshJob: kotlinx.coroutines.Job? = null
@@ -567,10 +565,7 @@ class RealChildInternetRepository internal constructor(
     }
 
     override fun addGuardDevice(mac: String, name: String, onResult: (Result<Unit>) -> Unit) =
-        mutate(mac, onResult, request = {
-            val official = officialSync?.add(mac, name)
-            api.addDevice(listOf(mac), name, official)
-        },
+        mutate(mac, onResult, request = { api.addDevice(listOf(mac), name) },
             hudText = "加入中…", recoverAdd = true, accepted = { response ->
                 val confirmedUid = response.data().text("uid")
                 if (confirmedUid.isNotBlank() && state.devices.none { it.summary.matchesChildGuardDevice(mac) }) {
@@ -581,8 +576,7 @@ class RealChildInternetRepository internal constructor(
     override fun removeGuardDevice(uid: String, onResult: (Result<Unit>) -> Unit) =
         mutate(uid, onResult, request = {
             val macs = state.devices.firstOrNull { it.summary.matchesChildGuardDevice(uid) }?.summary?.macAddresses.orEmpty().toList()
-            val official = officialSync?.remove(macs, uid)
-            api.removeDevice(resolveRouterUid(uid), macs, official)
+            api.removeDevice(resolveRouterUid(uid), macs)
         },
             hudText = "解除中…", accepted = {
             state = state.copy(devices = state.devices.filterNot { it.summary.matchesChildGuardDevice(uid) })

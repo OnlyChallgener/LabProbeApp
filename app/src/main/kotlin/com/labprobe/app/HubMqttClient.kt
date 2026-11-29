@@ -125,7 +125,7 @@ class HubRealtimeWebSocketClient(
             val targetUrl = activeUrl
             val token = activeToken
             val transport = runCatching {
-                OkHttpClient.Builder()
+                hubTransportClient()
                     .dns(dnsProvider())
                     .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                     .writeTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
