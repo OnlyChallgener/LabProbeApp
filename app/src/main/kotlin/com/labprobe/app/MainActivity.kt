@@ -2064,48 +2064,40 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         if (fresh.isEmpty() && onlineDevices.isNotEmpty() && !confirmedEmpty) return
         if (epoch > 0L) lastDevicesSnapshotEpoch = epoch
 
-        // The full snapshot owns terminal identity, online time and traffic. The
-        // compact devices frame only smooths instantaneous speed between snapshots.
         realtimeSmoother.acceptDevices(root)
         val previousOnline = onlineDevices
         val previousByMac = previousOnline.associateBy { cleanMac(it.mac) }
-        val freshWithPreservedRates = fresh.map { item ->
+        val mergedFresh = fresh.map { item ->
             val existing = previousByMac[cleanMac(item.mac)]
             if (existing != null) {
                 val merged = mergeDeviceSnapshot(existing, item)
-                // Frequent WSS snapshots omit bulky IPv6 history. Keep metadata
-                // already read from Hub for addresses still present in this sample.
                 val previousIpv6 = merged.ipv6Candidates.associateBy { it.address.lowercase() }
                 val ipv6Candidates = merged.ipv6Candidates.map { current ->
                     if (current.source == "ipv6List") previousIpv6[current.address.lowercase()] ?: current else current
                 }
-                merged.copy(
-                    realtimeUploadBytes = existing.realtimeUploadBytes,
-                    realtimeDownloadBytes = existing.realtimeDownloadBytes,
-                    ipv6Candidates = ipv6Candidates,
-                )
+                merged.copy(ipv6Candidates = ipv6Candidates)
             } else {
                 item
             }
         }
-        val freshByMac = freshWithPreservedRates.associateBy { cleanMac(it.mac) }
+        val freshByMac = mergedFresh.associateBy { cleanMac(it.mac) }
+        val freshOnline = mergedFresh.filter { it.online }
+        val freshNonOnline = mergedFresh.filter { !it.online }.map { it.asOfflinePreservingUnknown() }
         val disappeared = previousOnline
-            .filterNot { old -> freshByMac.containsKey(cleanMac(old.mac)) }
-            .map { old ->
-                old.asOfflinePreservingUnknown().copy(
-                    offlineAt = old.offlineAt.ifBlank { offlineNow() },
-                    lastSeenAt = old.lastSeenAt.ifBlank { offlineNow() },
-                )
-            }
+            .filterNot { old -> freshByMac[cleanMac(old.mac)]?.online == true }
+            .map { old -> old.asOfflinePreservingUnknown().copy(
+                offlineAt = old.offlineAt.ifBlank { offlineNow() },
+                lastSeenAt = old.lastSeenAt.ifBlank { offlineNow() }
+            ) }
         val updatedWatched = devices.map { current ->
             val currentMac = cleanMac(current.mac)
             val currentFresh = freshByMac[currentMac] ?: return@map current
             mergeDeviceSnapshot(current, currentFresh)
         }
 
-        if (freshWithPreservedRates != onlineDevices) onlineDevices = freshWithPreservedRates
+        if (freshOnline != onlineDevices) onlineDevices = freshOnline
         if (updatedWatched != devices) devices = updatedWatched
-        refreshOfflineDevices(offlineDevices + disappeared, freshWithPreservedRates)
+        refreshOfflineDevices(offlineDevices + disappeared + freshNonOnline, freshOnline)
         portMappingCache.updateFromApp(devices, onlineDevices, offlineDevices)
         persistCachesAsync()
     }

@@ -12,6 +12,35 @@ class DeviceRealtimeRateUnitsTest {
     )
 
     @Test
+    fun fullSnapshotUsesFreshRatesInsteadOfStaleHttpValues() {
+        val stale = device("AA:BB:CC:DD:EE:01")
+        val fresh = parseDeviceArray("""
+            [{"mac":"AA:BB:CC:DD:EE:01","state":"online","flowUp":2680,"flowDown":12000,"connectionCount":4}]
+        """.trimIndent()).single()
+
+        val merged = mergeDeviceSnapshot(stale, fresh)
+
+        assertEquals(335L, merged.realtimeUploadBytes)
+        assertEquals(1500L, merged.realtimeDownloadBytes)
+        assertEquals(4, merged.connectionCount)
+    }
+
+    @Test
+    fun fullSnapshotKeepsOfflineAndUnknownRowsOutOfOnlineList() {
+        val rows = parseDeviceArray("""
+            [
+              {"mac":"AA:BB:CC:DD:EE:01","state":"online"},
+              {"mac":"AA:BB:CC:DD:EE:02","state":"offline"},
+              {"mac":"AA:BB:CC:DD:EE:03","state":"2"}
+            ]
+        """.trimIndent())
+
+        assertEquals(1, rows.count { it.online })
+        assertEquals(DEVICE_PRESENCE_OFFLINE, rows[1].presenceState)
+        assertEquals(DEVICE_PRESENCE_ONLINE_UNCONFIRMED, rows[2].presenceState)
+    }
+
+    @Test
     fun rawFirmwareBitRatesConvertToDeviceByteRatesWithoutSwappingDirections() {
         val parsed = parseDeviceArray("""
             [{"mac":"AA:BB:CC:DD:EE:01","flowUp":2680,"flowDown":12000}]
