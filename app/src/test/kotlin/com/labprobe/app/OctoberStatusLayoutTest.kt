@@ -41,6 +41,21 @@ class OctoberStatusLayoutTest {
         compose.onNodeWithText("65534").assertIsDisplayed()
         captureScreenRoboImage("build/outputs/roborazzi/oct05-router-hero.png")
     }
+    @Test fun be50HeroHidesIpv6ConnectionCard() {
+        compose.setContent {
+            Surface {
+                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                    RouterHeroCard(RouterDashboardUi(name = "BE50", online = true, frameEpochMs = 1,
+                        ipv4Connections = 12, ipv6Connections = 0, uploadBps = 100,
+                        downloadBps = 200, uptimeSeconds = 1000, temperature = 40.0,
+                        onlineDevices = 3), true, null, false, {}, {}, {}, {})
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("IPv4 连接数").assertIsDisplayed()
+        compose.onNodeWithText("IPv6 连接数").assertDoesNotExist()
+    }
     @Test fun quietReportAndRemoveDialogAreCompact() {
         compose.setContent {
             Surface {

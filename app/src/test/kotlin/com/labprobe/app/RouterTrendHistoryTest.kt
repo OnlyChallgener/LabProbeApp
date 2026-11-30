@@ -10,17 +10,17 @@ class RouterTrendHistoryTest {
         .put("uploadBps", upload).put("downloadBps", 900L)
         .put("ipv4Connections", 65).put("ipv6Connections", 38)
 
-    @Test fun retainsRawSpikeBeforeDisplaySmoothing() {
+    @Test fun recordsTheSameSmoothedValueShownByTheHero() {
         val smoother = RealtimeDisplaySmoother()
         smoother.acceptRouter(sample(1_000, 100), now = 1_000)
         smoother.renderRouter(JSONObject(), now = 1_000)
         smoother.acceptRouter(sample(2_000, 90_000), now = 2_000)
-        val raw = smoother.trendHistory.samples.value.last()
         val displayed = smoother.renderRouter(JSONObject(), now = 2_000)!!
             .getJSONObject("telemetry").getJSONObject("wan").getLong("uploadBps")
-        assertEquals(90_000L, raw.uploadBps)
-        assertTrue(displayed < raw.uploadBps)
-        assertEquals(103L, raw.sessions)
+        val point = smoother.trendHistory.samples.value.last()
+        assertEquals(displayed, point.uploadBps)
+        assertTrue(displayed < 90_000L)
+        assertEquals(103L, point.sessions)
     }
 
     @Test fun acceptsMissingIpv6ButSkipsDuplicateOutOfOrderAndStaleSamples() {
@@ -48,8 +48,27 @@ class RouterTrendHistoryTest {
         assertEquals(100_000L, points.first().elapsedMs)
         history.record(sample(1_030_000L).put("sampleAgeMs", 500), 1_030_500L)
         assertEquals(30_000L, history.samples.value.last().elapsedMs - points.last().elapsedMs)
-        repeat(2_000) { history.record(sample(1_031_000L + it), 1_031_000L + it) }
-        assertEquals(RouterTrendHistory.MAX_SAMPLES, history.samples.value.size)
+        repeat(2_000) { history.record(sample(1_031_000L + it * 1_000L), 1_031_000L + it * 1_000L) }
+        assertEquals(901, history.samples.value.size)
+        assertTrue(history.samples.value.size <= RouterTrendHistory.MAX_SAMPLES)
+    }
+
+    @Test fun subSecondFramesAreCoalescedIntoOnePoint() {
+        val history = RouterTrendHistory()
+        history.record(sample(1_000), 1_000)
+        history.record(sample(1_500), 1_500)
+        assertEquals(1, history.samples.value.size)
+    }
+
+    @Test fun staleConnectionsAreUnknownWhileSpeedStillRecords() {
+        val history = RouterTrendHistory()
+        history.record(sample(1_000), 1_000)
+        history.record(sample(2_000).put("connectionsEpochMs", 0L), 2_000)
+        val point = history.samples.value.last()
+        assertEquals(100L, point.uploadBps)
+        assertEquals(-1L, point.ipv4)
+        assertEquals(-1L, point.ipv6)
+        assertEquals(-1L, point.sessions)
     }
 }
 

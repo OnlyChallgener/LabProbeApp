@@ -282,6 +282,7 @@ data class RouterCapabilities(
     val ddns: Boolean = false,
     val wireguard: Boolean = false,
     val diagnostic: Boolean = false,
+    val ipv6ConnectionCount: Boolean = true,
     val routerSerial: String = "",
     val firmwareVersion: String = ""
 ) {
@@ -295,6 +296,7 @@ data class RouterCapabilities(
         put("ddns", ddns)
         put("wireguard", wireguard)
         put("diagnostic", diagnostic)
+        put("ipv6ConnectionCount", ipv6ConnectionCount)
         put("routerSerial", routerSerial)
         put("firmwareVersion", firmwareVersion)
     }
@@ -330,6 +332,7 @@ data class RouterCapabilities(
                 ddns = features.optBoolean("ddns"),
                 wireguard = features.optBoolean("wireguard"),
                 diagnostic = features.optBoolean("diagnostic"),
+                ipv6ConnectionCount = features.optBoolean("ipv6ConnectionCount", true),
                 routerSerial = serial.trim(),
                 firmwareVersion = version.trim()
             )

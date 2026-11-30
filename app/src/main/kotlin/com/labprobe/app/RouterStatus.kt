@@ -229,6 +229,7 @@ internal data class RouterDashboardUi(
     val updatedAt: String = "--",
     val telemetryStale: Boolean = true,
     val detailsStale: Boolean = true,
+    val supportsIpv6ConnectionCount: Boolean = true,
     val refreshCompletedNonce: Long = 0
 )
 
@@ -634,6 +635,7 @@ private fun parseRouterDashboard(root: JSONObject?, credentials: JSONObject? = n
         updatedAt = root.optString("telemetryAt").ifBlank { root.optString("receivedAt") }.ifBlank { "--" },
         telemetryStale = root.optBoolean("telemetryStale", true),
         detailsStale = root.optBoolean("detailsStale", true),
+        supportsIpv6ConnectionCount = root.optBoolean("ipv6ConnectionCount", true),
         refreshCompletedNonce = root.optLong("refreshCompletedNonce", 0)
     )
 }
@@ -690,6 +692,7 @@ fun RouterStatusScreen(prefs: AppPrefs, state: AppState, onBack: () -> Unit, onO
         },
     )
     val be50 = isWorkspaceBe50(prefs, ui.model, ui.name)
+    val hideIpv6Connections = be50 || !ui.supportsIpv6ConnectionCount
 
     LaunchedEffect(Unit) {
         state.refreshRouterDashboard(silent = true)
@@ -766,7 +769,7 @@ fun RouterStatusScreen(prefs: AppPrefs, state: AppState, onBack: () -> Unit, onO
         if (state.routerDashboardError.isNotBlank()) RouterHubStatusError(state.routerDashboardError)
         RouterHeroCard(
             ui = ui,
-            isBe50 = be50,
+            isBe50 = hideIpv6Connections,
             routerImage = routerImage,
             trendSamples = state.routerTrendSamples,
             refreshing = refreshing,
@@ -775,7 +778,7 @@ fun RouterStatusScreen(prefs: AppPrefs, state: AppState, onBack: () -> Unit, onO
             onEdit = { showRouterEditor = true },
             onOpenRouter = ::openRouterUrl
         )
-        RouterRealtimeCard(ui, state, isBe50 = be50)
+        RouterRealtimeCard(ui, state, isBe50 = hideIpv6Connections)
         RouterNetworkCard(ui, rawUi.wans.associateBy { it.wanId })
         RouterPortsCard(ui, onShowLegend = { showPortLegend = true })
         Spacer(Modifier.height(4.dp))

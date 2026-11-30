@@ -83,6 +83,8 @@ class RealtimeDisplaySmoother {
     private var routerSource = ""
     private var routerInitialAgeMs = Long.MAX_VALUE
     private var routerReceivedAt = 0L
+    private var routerConnectionsEpochMs = 0L
+    private var routerSlowEpochMs = 0L
     private var lastRouterRender: RouterRenderKey? = null
 
     private val deviceTracks = LinkedHashMap<String, DeviceTrack>()
@@ -98,15 +100,43 @@ class RealtimeDisplaySmoother {
         val epochMs = payload.optLong("sampleEpochMs", 0L)
         if (epochMs <= 0L) return
         val ageMs = payload.optLong("sampleAgeMs", 0L).coerceAtLeast(0L)
+        val connectionsEpochMs = payload.optLong("connectionsEpochMs", epochMs)
+        val slowEpochMs = payload.optLong("slowEpochMs", 0L)
 
         if (epochMs == routerSampleEpochMs) {
+            var changed = false
+            if (connectionsEpochMs > routerConnectionsEpochMs) {
+                routerDiscrete = routerDiscrete.copy(
+                    ipv4Connections = payload.optLong("ipv4Connections", routerDiscrete.ipv4Connections).coerceAtLeast(0L),
+                    ipv6Connections = if (payload.has("ipv6Connections") && !payload.isNull("ipv6Connections")) {
+                        payload.optLong("ipv6Connections", -1L).coerceAtLeast(0L)
+                    } else routerDiscrete.ipv6Connections,
+                    ipv4HalfConnections = payload.optLong("ipv4HalfConnections", routerDiscrete.ipv4HalfConnections).coerceAtLeast(0L),
+                    ipv6HalfConnections = payload.optLong("ipv6HalfConnections", routerDiscrete.ipv6HalfConnections).coerceAtLeast(0L),
+                    cps = payload.optLong("cps", routerDiscrete.cps).coerceAtLeast(0L),
+                )
+                routerConnectionsEpochMs = connectionsEpochMs
+                changed = true
+            }
+            if (slowEpochMs > routerSlowEpochMs) {
+                routerTarget = routerTarget.copy(
+                    cpuPercent = measuredRouterNumber(payload, "cpuPercent") ?: routerTarget.cpuPercent,
+                    memoryPercent = measuredRouterNumber(payload, "memoryPercent") ?: routerTarget.memoryPercent,
+                    temperatureC = measuredRouterNumber(payload, "temperatureC") ?: routerTarget.temperatureC,
+                    temperature2gC = measuredRouterNumber(payload, "temperature2gC") ?: routerTarget.temperature2gC,
+                    temperature5gC = measuredRouterNumber(payload, "temperature5gC") ?: routerTarget.temperature5gC,
+                    storagePercent = measuredRouterNumber(payload, "storagePercent") ?: routerTarget.storagePercent,
+                )
+                routerSlowEpochMs = slowEpochMs
+                changed = true
+            }
+            if (changed) routerDirty = true
             routerInitialAgeMs = max(effectiveAge(routerInitialAgeMs, routerReceivedAt, now), ageMs)
             routerReceivedAt = now
             return
         }
         if (epochMs < routerSampleEpochMs) return
 
-        trendHistory.record(payload, now)
         if (payload.has("wans")) {
             routerWans = payload.optJSONArray("wans")?.toString()
         }
@@ -131,16 +161,21 @@ class RealtimeDisplaySmoother {
         routerSource = payload.optString("source").trim().ifBlank { routerSource }
         routerInitialAgeMs = ageMs
         routerReceivedAt = now
+        routerConnectionsEpochMs = maxOf(routerConnectionsEpochMs, connectionsEpochMs)
+        routerSlowEpochMs = maxOf(routerSlowEpochMs, slowEpochMs)
+        val previousDiscrete = routerDiscrete
         routerDiscrete = RouterDiscrete(
-            totalUploadBytes = payload.optLong("totalUploadBytes", 0L).coerceAtLeast(0L),
-            totalDownloadBytes = payload.optLong("totalDownloadBytes", 0L).coerceAtLeast(0L),
-            uptimeSeconds = payload.optLong("uptimeSeconds", 0L).coerceAtLeast(0L),
-            onlineDeviceCount = payload.optInt("onlineDeviceCount", 0).coerceAtLeast(0),
-            ipv4Connections = payload.optLong("ipv4Connections", 0L).coerceAtLeast(0L),
-            ipv6Connections = if (payload.has("ipv6Connections") && !payload.isNull("ipv6Connections")) payload.optLong("ipv6Connections", -1L).coerceAtLeast(0L) else -1L,
-            ipv4HalfConnections = payload.optLong("ipv4HalfConnections", 0L).coerceAtLeast(0L),
-            ipv6HalfConnections = payload.optLong("ipv6HalfConnections", 0L).coerceAtLeast(0L),
-            cps = payload.optLong("cps", 0L).coerceAtLeast(0L),
+            totalUploadBytes = payload.optLong("totalUploadBytes", previousDiscrete.totalUploadBytes).coerceAtLeast(0L),
+            totalDownloadBytes = payload.optLong("totalDownloadBytes", previousDiscrete.totalDownloadBytes).coerceAtLeast(0L),
+            uptimeSeconds = payload.optLong("uptimeSeconds", previousDiscrete.uptimeSeconds).coerceAtLeast(0L),
+            onlineDeviceCount = payload.optInt("onlineDeviceCount", previousDiscrete.onlineDeviceCount).coerceAtLeast(0),
+            ipv4Connections = payload.optLong("ipv4Connections", previousDiscrete.ipv4Connections).coerceAtLeast(0L),
+            ipv6Connections = if (payload.has("ipv6Connections") && !payload.isNull("ipv6Connections")) {
+                payload.optLong("ipv6Connections", -1L).coerceAtLeast(0L)
+            } else previousDiscrete.ipv6Connections,
+            ipv4HalfConnections = payload.optLong("ipv4HalfConnections", previousDiscrete.ipv4HalfConnections).coerceAtLeast(0L),
+            ipv6HalfConnections = payload.optLong("ipv6HalfConnections", previousDiscrete.ipv6HalfConnections).coerceAtLeast(0L),
+            cps = payload.optLong("cps", previousDiscrete.cps).coerceAtLeast(0L),
         )
     }
 
@@ -257,8 +292,11 @@ class RealtimeDisplaySmoother {
             if (value >= 0.0) sample.put(field, value)
         }
         if (discrete.ipv6Connections >= 0L) sample.put("ipv6Connections", discrete.ipv6Connections)
+        if (routerConnectionsEpochMs > 0L) sample.put("connectionsEpochMs", routerConnectionsEpochMs)
+        if (routerSlowEpochMs > 0L) sample.put("slowEpochMs", routerSlowEpochMs)
         routerWans?.let { sample.put("wans", JSONArray(it)) }
         if (routerSource.isNotBlank()) sample.put("source", routerSource)
+        trendHistory.record(sample, now)
         return mergeLiteRouterRealtime(base, sample).also {
             it.put("realtimeSampleAgeMs", ageMs)
             it.put("realtimeSmoothing", !stale)
@@ -329,6 +367,8 @@ class RealtimeDisplaySmoother {
         routerSource = ""
         routerInitialAgeMs = Long.MAX_VALUE
         routerReceivedAt = 0L
+        routerConnectionsEpochMs = 0L
+        routerSlowEpochMs = 0L
         lastRouterRender = null
         deviceTracks.clear()
         deviceDisplaySnapshot.clear()

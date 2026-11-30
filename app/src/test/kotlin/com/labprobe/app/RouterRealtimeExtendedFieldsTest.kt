@@ -79,6 +79,42 @@ class RouterRealtimeExtendedFieldsTest {
     }
 
     @Test
+    fun sameEpochConnectionRefreshUpdatesWithoutNewFastSample() {
+        val smoother = RealtimeDisplaySmoother()
+        smoother.acceptRouter(JSONObject()
+            .put("sampleEpochMs", 1_000L)
+            .put("downloadBps", 100L)
+            .put("connectionsEpochMs", 1_000L)
+            .put("ipv4Connections", 10L), now = 1_000L)
+        val first = requireNotNull(smoother.renderRouter(JSONObject(), now = 1_000L))
+        smoother.acceptRouter(JSONObject()
+            .put("sampleEpochMs", 1_000L)
+            .put("connectionsEpochMs", 2_000L)
+            .put("ipv4Connections", 11L), now = 2_000L)
+        val second = requireNotNull(smoother.renderRouter(first, now = 2_000L))
+        assertEquals(11L, second.optLong("ipv4Connections"))
+        assertEquals(100L, second.optLong("downloadBps"))
+    }
+
+    @Test
+    fun sameEpochSlowRefreshUpdatesStorageWithoutRefreshingFastEpoch() {
+        val smoother = RealtimeDisplaySmoother()
+        smoother.acceptRouter(JSONObject()
+            .put("sampleEpochMs", 1_000L)
+            .put("slowEpochMs", 1_000L)
+            .put("storagePercent", 10.0), now = 1_000L)
+        val first = requireNotNull(smoother.renderRouter(JSONObject(), now = 1_000L))
+        smoother.acceptRouter(JSONObject()
+            .put("sampleEpochMs", 1_000L)
+            .put("slowEpochMs", 2_000L)
+            .put("storagePercent", 20.0), now = 2_000L)
+        val second = requireNotNull(smoother.renderRouter(first, now = 2_000L))
+        val storage = second.optDouble("storagePercent")
+        assertTrue(storage > 10.0 && storage <= 20.0)
+        assertEquals(1_000L, second.optLong("sampleEpochMs"))
+    }
+
+    @Test
     fun parseDdnsListAcceptsServicesAndListKeys() {
         val jsonServices = JSONObject("""
             {"services":[{"service":"0","service_name":"aliyun.com","domain":"rj.example.com","username":"ak","enable":true}]}

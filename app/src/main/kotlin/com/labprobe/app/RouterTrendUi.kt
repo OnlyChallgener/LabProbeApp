@@ -87,7 +87,13 @@ internal fun RouterTrendPanel(history: StateFlow<List<RouterTrendSample>>, showI
             Text("↑ 上传 ${reading?.let { trendRate(it.uploadBps) } ?: "--"}",
                 Modifier.weight(1f), style = LabTypography.Value, color = LabV2.Primary)
         }
-        Text(reading?.let { "会话 ${it.sessions}  ·  IPv4 ${it.ipv4} / IPv6 ${if (showIpv6 && it.ipv6 >= 0) it.ipv6 else "不支持"}" } ?: "会话 --  ·  IPv4 -- / IPv6 --",
+        val ipv4Text = reading?.ipv4?.takeIf { it >= 0L }?.toString() ?: "--"
+        val ipv6Text = when {
+            !showIpv6 -> "不支持"
+            reading != null && reading.ipv6 >= 0L -> reading.ipv6.toString()
+            else -> "--"
+        }
+        Text(reading?.let { "会话 ${if (it.sessions >= 0L) it.sessions.toString() else "--"}  ·  IPv4 $ipv4Text / IPv6 $ipv6Text" } ?: "会话 --  ·  IPv4 -- / IPv6 --",
             style = LabTypography.Supporting, color = LabV2.InkMuted)
 
         val status = when {
@@ -234,8 +240,9 @@ private fun TrendCanvas(
 
             series(speedTop, speedBottom, speedMax, LabV2.Green) { it.downloadBps }
             series(speedTop, speedBottom, speedMax, LabV2.Primary) { it.uploadBps }
-            series(sessionsTop, sessionsBottom, sessionMax, LabV2.Primary) { it.ipv4 }
-            if (showIpv6 && samples.all { it.ipv6 >= 0 })
+            if (samples.all { it.ipv4 >= 0L })
+                series(sessionsTop, sessionsBottom, sessionMax, LabV2.Primary) { it.ipv4 }
+            if (showIpv6 && samples.all { it.ipv6 >= 0L })
                 series(sessionsTop, sessionsBottom, sessionMax, Color(0xFF0EA5E9)) { it.ipv6 }
 
             selected?.let { sel ->

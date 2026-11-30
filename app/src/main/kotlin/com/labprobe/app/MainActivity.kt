@@ -1798,6 +1798,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
     private var lastWssSampleEpochMs = 0L
     private var lastFallbackSampleEpochMs = 0L
     private var lastRouterSampleEpochMs = 0L
+    private var wssConnectedAt = 0L
     private val realtimeFreshness = RealtimeFreshnessTracker()
     @Volatile private var realtimeSessionGeneration = 0L
     private fun ownsRealtimeSession(generation: Long, hub: String, token: String): Boolean =
@@ -1817,6 +1818,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     HubRealtimeState.Connected -> {
                         mqttConnected = true
                         hubConnected = true
+                        wssConnectedAt = SystemClock.elapsedRealtime()
                         if (!realtimeFallbackActive && !realtimeDataFresh) {
                             message = if (lastRouterRealtimeAt > 0L) "实时链路已连接，等待最新数据" else "实时链路已连接，等待首帧数据"
                         }
@@ -1834,6 +1836,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     HubRealtimeState.Connecting -> {
                         realtimeFirstFrameJob?.cancel()
                         mqttConnected = false
+                        wssConnectedAt = 0L
                         if (!realtimeFallbackActive) {
                             realtimeFreshnessJob?.cancel()
                             realtimeDataFresh = false
@@ -1843,6 +1846,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                     is HubRealtimeState.Reconnecting -> {
                         realtimeFirstFrameJob?.cancel()
                         mqttConnected = false
+                        wssConnectedAt = 0L
                         if (!realtimeFallbackActive) {
                             realtimeFreshnessJob?.cancel()
                             realtimeDataFresh = false
@@ -1853,6 +1857,7 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                         realtimeFirstFrameJob?.cancel()
                         realtimeFreshnessJob?.cancel()
                         mqttConnected = false
+                        wssConnectedAt = 0L
                         message = if (hubConnected) "Hub 已连接，等待实时链路" else message
                     }
                 }
@@ -2001,14 +2006,23 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         if (!silent) loading = true
         try {
             val api = HubApi(prefs)
-            val needsReconnect = !hubConnected
-            if (needsReconnect || forceHealth) {
+            if (!hubConnected || forceHealth) {
                 if (!silent) message = "正在连接 Hub..."
-                api.keepaliveWithRetry(1)
-                if (!ownsActiveWorkspace()) return
-                hubConnected = true
+                try {
+                    api.keepaliveWithRetry(1)
+                    if (!ownsActiveWorkspace()) return
+                    hubConnected = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (ownsActiveWorkspace()) {
+                        hubConnected = false
+                        if (!silent) message = "连接暂未恢复，已保留上次数据：${appErrorZh(error.message)}"
+                    }
+                    return
+                }
             }
-            val fullDue = forceFull || needsReconnect || prefs.syncRevision <= 0L ||
+            val fullDue = forceFull || prefs.syncRevision <= 0L ||
                 prefs.syncHub != prefs.hub ||
                 System.currentTimeMillis() - prefs.lastFullSyncAt >= FULL_SYNC_INTERVAL_MS
             if (!silent) message = if (fullDue) "正在校准完整数据..." else "正在同步变化..."
@@ -2020,10 +2034,9 @@ class AppState(private val prefs: AppPrefs, context: Context) {
             throw cancelled
         } catch (error: Exception) {
             if (!ownsActiveWorkspace()) return
-            hubConnected = mqttConnected
-            if (!silent) message = if (mqttConnected)
-                "实时链路正常，完整数据同步暂时失败，已保留上次数据"
-            else "连接暂未恢复，已保留上次数据：${appErrorZh(error.message)}"
+            if (!silent) message = if (hubConnected)
+                "Hub 已连接，数据同步暂时失败，已保留上次数据"
+                else "连接暂未恢复，已保留上次数据：${appErrorZh(error.message)}"
             // Reconnect is scheduled by the realtime recovery loop; do not
             // hold the refresh lock through another five long network retries.
         } finally {
@@ -2118,7 +2131,6 @@ class AppState(private val prefs: AppPrefs, context: Context) {
             if (!foregroundActive || !ownsRealtimeSession(requestedSession, requestedHub, requestedToken)) return@supervisorScope
             devicesPayload?.let { realtimeSmoother.acceptDevices(it) }
             val now = SystemClock.elapsedRealtime()
-            realtimeSmoother.renderRouter(routerDashboard, now)?.let { routerDashboard = it }
             val nextOnline = realtimeSmoother.renderDevices(onlineDevices, now)
             if (nextOnline !== onlineDevices) onlineDevices = nextOnline
             val nextDevices = realtimeSmoother.renderDevices(devices, now)
@@ -2200,12 +2212,13 @@ class AppState(private val prefs: AppPrefs, context: Context) {
         if (prefs.hub.isBlank() || prefs.token.isBlank()) return
         if (!ensureHubIdentity()) {
             if (identityRetryJob?.isActive != true) identityRetryJob = stateScope.launch {
-                while (ownsActiveWorkspace() && foregroundActive) {
-                    delay(3_000)
-                    if (foregroundActive && ensureHubIdentity()) {
+                repeat(3) { attempt ->
+                    delay(if (attempt == 0) 3_000L else 10_000L)
+                    if (!ownsActiveWorkspace() || !foregroundActive) return@launch
+                    if (ensureHubIdentity()) {
                         startRealtime()
                         launch { refreshAll(forceFull = true, silent = true) }
-                        break
+                        return@launch
                     }
                 }
             }
@@ -2236,6 +2249,9 @@ class AppState(private val prefs: AppPrefs, context: Context) {
                 delay(2_000L)
                 if (!foregroundActive || prefs.hub.isBlank() || prefs.token.isBlank()) continue
                 val now = SystemClock.elapsedRealtime()
+                if (mqttConnected && lastWssRouterRealtimeAt == 0L && wssConnectedAt > 0L &&
+                    now - wssConnectedAt < 20_000L
+                ) continue
                 if (!realtimeFallbackActive && realtimeDataFresh) continue
                 val wssBeforeRequest = lastWssRouterRealtimeAt
                 val requestedHub = prefs.hub
@@ -2363,8 +2379,11 @@ class AppState(private val prefs: AppPrefs, context: Context) {
     }
 
     fun stopRealtime() {
+        identityRetryJob?.cancel()
+        identityRetryJob = null
         realtimeSessionGeneration += 1L
         realtimeFreshness.reset()
+        wssConnectedAt = 0L
         realtimeClient.stop()
         realtimeFallbackJob?.cancel()
         realtimeFallbackJob = null
@@ -3369,9 +3388,9 @@ private fun LabProbeWorkspaceApp(
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         CertificateReminderCenter.notifyDue(context, prefs)
-        // Establish Hub-native WSS first. Full HTTP sync is independent and must
-        // never delay the connected state or initial realtime snapshots.
-        state.startRealtime()
+        // Establish Hub-native WSS and HTTP sync independently. Identity
+        // verification is shared by the existing identity mutex.
+        launch { state.startRealtime() }
         launch { state.refreshAll(forceFull = true) }
         delay(1500L)
         updateChecking = true

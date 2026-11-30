@@ -12,7 +12,7 @@ internal data class RouterTrendSample(
     val ipv4: Long,
     val ipv6: Long,
 ) {
-    val sessions: Long get() = ipv4 + ipv6.coerceAtLeast(0)
+    val sessions: Long get() = if (ipv4 < 0L) -1L else ipv4 + ipv6.coerceAtLeast(0)
 }
 
 /** Bounded, raw telemetry history owned by the app state, never by a screen. */
@@ -20,6 +20,7 @@ internal class RouterTrendHistory {
     companion object {
         const val RETENTION_MS = 15 * 60_000L
         const val GAP_MS = 15_000L
+        const val FRAME_INTERVAL_MS = 1_000L
         const val MAX_SAMPLES = 1_800
         const val MAX_VALID_SPEED_BPS = 10_000_000_000L // 10 Gbps physical link ceiling
     }
@@ -34,22 +35,30 @@ internal class RouterTrendHistory {
         val previous = mutableSamples.value
         if (epoch <= 0L || epoch <= (previous.lastOrNull()?.epochMs ?: 0L)) return
         if (age > GAP_MS || payload.optBoolean("stale", false)) return
-        val fields = listOf("uploadBps", "downloadBps", "ipv4Connections")
-        // Missing telemetry is unknown, not a zero-valued measurement.
-        val values = fields.map { key ->
-            payload.opt(key)?.toString()?.toDoubleOrNull()
-                ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE.toDouble() }
-                ?.toLong() ?: return
-        }
-        val ipv6 = payload.opt("ipv6Connections")?.toString()?.toDoubleOrNull()
+        val upload = payload.opt("uploadBps")?.toString()?.toDoubleOrNull()
             ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE.toDouble() }
-            ?.toLong() ?: -1L
-        if (values[2] > Long.MAX_VALUE - ipv6.coerceAtLeast(0L)) return
+            ?.toLong() ?: return
+        val download = payload.opt("downloadBps")?.toString()?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE.toDouble() }
+            ?.toLong() ?: return
         val elapsed = receivedElapsedMs - age
-        if (elapsed <= (previous.lastOrNull()?.elapsedMs ?: Long.MIN_VALUE)) return
-        val upload = if (values[0] > MAX_VALID_SPEED_BPS) previous.lastOrNull()?.uploadBps ?: 0L else values[0]
-        val download = if (values[1] > MAX_VALID_SPEED_BPS) previous.lastOrNull()?.downloadBps ?: 0L else values[1]
-        val point = RouterTrendSample(epoch, elapsed, upload, download, values[2], ipv6)
+        val last = previous.lastOrNull()
+        if (last != null && elapsed <= last.elapsedMs) return
+        if (last != null && elapsed - last.elapsedMs < FRAME_INTERVAL_MS) return
+
+        val connectionsEpoch = payload.optLong("connectionsEpochMs", epoch)
+        val connectionsAge = if (connectionsEpoch > 0L) maxOf(0L, epoch - connectionsEpoch + age) else Long.MAX_VALUE
+        val connectionsFresh = connectionsAge <= GAP_MS
+        val ipv4 = if (connectionsFresh) payload.opt("ipv4Connections")?.toString()?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE.toDouble() }
+            ?.toLong() ?: -1L else -1L
+        val ipv6 = if (connectionsFresh) payload.opt("ipv6Connections")?.toString()?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE.toDouble() }
+            ?.toLong() ?: -1L else -1L
+        if (ipv4 > Long.MAX_VALUE - ipv6.coerceAtLeast(0L)) return
+        val safeUpload = if (upload > MAX_VALID_SPEED_BPS) previous.lastOrNull()?.uploadBps ?: 0L else upload
+        val safeDownload = if (download > MAX_VALID_SPEED_BPS) previous.lastOrNull()?.downloadBps ?: 0L else download
+        val point = RouterTrendSample(epoch, elapsed, safeUpload, safeDownload, ipv4, ipv6)
         mutableSamples.value = (previous.dropWhile { it.elapsedMs < elapsed - RETENTION_MS } + point)
             .takeLast(MAX_SAMPLES)
     }
